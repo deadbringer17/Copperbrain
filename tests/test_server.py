@@ -1,7 +1,12 @@
+import asyncio
+import threading
+from collections.abc import Coroutine
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, TypeVar
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from copperbrain import server
 from copperbrain.errors import CopperbrainError
@@ -9,6 +14,7 @@ from copperbrain.models import (
     BomLine,
     ComponentCandidate,
     DrcReport,
+    ErrorCode,
     ManufacturingProfile,
     NetClassAssignment,
     NetClassRule,
@@ -18,6 +24,46 @@ from copperbrain.models import (
     ValidationReport,
 )
 from copperbrain.server import _resolve_asset, mcp
+
+Result = TypeVar("Result")
+
+READ_ONLY_TOOLS = {
+    "analyze_pcb_constraints",
+    "analyze_placement",
+    "analyze_schematic",
+    "analyze_unrouted_nets",
+    "assess_pcb_readiness",
+    "compare_components",
+    "detect_kicad",
+    "estimate_bom_cost",
+    "estimate_component_cost",
+    "find_alternatives",
+    "get_component_details",
+    "get_connectivity_metrics",
+    "get_footprint_placement",
+    "get_pcb_summary",
+    "get_project_summary",
+    "get_routing_backend_status",
+    "inspect_pcb_net",
+    "open_project",
+    "propose_component_placement",
+    "propose_design_rules",
+    "propose_pcb_routing",
+    "run_drc",
+    "run_erc",
+    "search_components",
+    "suggest_bom_substitutions",
+    "trace_net",
+    "validate_change",
+    "validate_pcb_acceptance",
+    "validate_pcb_rule_change",
+    "validate_project_creation",
+}
+
+
+def call(handler: Coroutine[Any, Any, Result]) -> Result:
+    """Drive one async MCP tool from a synchronous test."""
+    return asyncio.run(handler)
 
 
 class Dump:
@@ -116,6 +162,115 @@ def test_server_exposes_only_three_preview_phases() -> None:
     }
 
 
+def test_every_tool_publishes_a_title_and_behaviour_hints() -> None:
+    for name, tool in mcp._tool_manager._tools.items():
+        annotations = tool.annotations
+        assert annotations is not None, name
+        assert tool.title, name
+        assert annotations.title == tool.title, name
+        assert annotations.readOnlyHint is (name in READ_ONLY_TOOLS), name
+        if annotations.readOnlyHint:
+            assert annotations.destructiveHint is False, name
+
+
+def test_acceptance_and_rollback_tools_are_marked_destructive() -> None:
+    tools = mcp._tool_manager._tools
+    destructive = {
+        name
+        for name, tool in tools.items()
+        if tool.annotations is not None and tool.annotations.destructiveHint
+    }
+    assert destructive == {
+        "accept_schematic",
+        "accept_design_rules",
+        "accept_pcb",
+        "rollback_accepted_phase",
+    }
+
+
+def _opaque_properties(schema: dict[str, object]) -> set[str]:
+    """Find parameters an MCP client cannot fill in because they carry no field schema."""
+    properties = schema.get("properties")
+    assert isinstance(properties, dict)
+    opaque: set[str] = set()
+    for name, definition in properties.items():
+        payload = definition if isinstance(definition, dict) else {}
+        if payload.get("type") == "object" and "properties" not in payload:
+            opaque.add(name)
+        items = payload.get("items")
+        if isinstance(items, dict) and items.get("type") == "object" and "properties" not in items:
+            opaque.add(name)
+    return opaque
+
+
+def test_no_tool_exposes_an_untyped_object_parameter() -> None:
+    """Free-form ``object`` parameters leave an MCP client guessing the payload shape."""
+    for name, tool in mcp._tool_manager._tools.items():
+        assert _opaque_properties(tool.parameters) == set(), name
+
+
+def test_typed_request_parameters_publish_their_field_schema() -> None:
+    routing = mcp._tool_manager._tools["propose_pcb_routing"].parameters
+    assert routing["properties"]["request"]["$ref"] == "#/$defs/RoutingRequest"
+    definition = routing["$defs"]["RoutingRequest"]["properties"]
+    assert definition["preferred_layer"]["enum"] == ["F.Cu", "B.Cu"]
+    assert definition["candidate_count"]["maximum"] == 3
+
+
+def test_enumerated_string_parameters_replace_undocumented_magic_values() -> None:
+    tools = mcp._tool_manager._tools
+    assert tools["accept_schematic"].parameters["properties"]["change_kind"]["enum"] == [
+        "project_creation",
+        "schematic",
+    ]
+    assert tools["rollback_accepted_phase"].parameters["properties"]["phase"]["enum"] == [
+        "project_creation",
+        "schematic",
+        "design_rules",
+        "pcb",
+    ]
+
+
+def test_blocking_handlers_leave_the_event_loop_thread_free(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Long KiCad and router calls must not stall the stdio loop that carries them."""
+    observed: dict[str, int] = {}
+
+    def record(path: Path) -> Dump:
+        observed["worker"] = threading.get_ident()
+        return Dump({"path": str(path)})
+
+    monkeypatch.setattr(server.projects, "open_project", record)
+
+    async def drive() -> None:
+        observed["loop"] = threading.get_ident()
+        await server.open_project(str(tmp_path))
+
+    asyncio.run(drive())
+    assert observed["worker"] != observed["loop"]
+
+
+def test_structured_errors_reach_the_client_with_code_hint_and_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(session_id: str) -> Dump:
+        raise CopperbrainError(
+            ErrorCode.CONFLICT,
+            "The reviewed phase preview has been superseded",
+            actionable_hint="Prepare the phase again before accepting it.",
+            details={"change_set_id": "c"},
+        )
+
+    monkeypatch.setattr(server.projects, "run_erc", refuse)
+    with pytest.raises(ToolError) as failure:
+        call(server.run_erc("s"))
+    message = str(failure.value)
+    assert "conflict:" in message
+    assert "next step: Prepare the phase again before accepting it." in message
+    assert '"change_set_id": "c"' in message
+
+
 def test_aggregate_acceptance_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server.project_creation, "apply", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.changes, "apply", lambda *args, **kwargs: Dump())
@@ -125,14 +280,14 @@ def test_aggregate_acceptance_transport_wrappers(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(server.pcb_phase, "apply", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_phase, "rollback", lambda *args, **kwargs: Dump())
 
-    assert server.accept_schematic("c", "project_creation", True)["ok"]
-    assert server.accept_schematic("c", "schematic", True)["ok"]
-    assert server.accept_design_rules("c", True, True)["ok"]
+    assert call(server.accept_schematic("c", "project_creation", True))["ok"]
+    assert call(server.accept_schematic("c", "schematic", True))["ok"]
+    assert call(server.accept_design_rules("c", True, True))["ok"]
     request = {"routing_batches": [{"nets": ["/SIG"]}]}
-    assert server.prepare_pcb_acceptance("s", request)["ok"]
-    assert server.validate_pcb_acceptance("c")["ok"]
-    assert server.accept_pcb("c", True, True)["ok"]
-    assert server.rollback_accepted_phase("pcb", "c")["ok"]
+    assert call(server.prepare_pcb_acceptance("s", request))["ok"]
+    assert call(server.validate_pcb_acceptance("c"))["ok"]
+    assert call(server.accept_pcb("c", True, True))["ok"]
+    assert call(server.rollback_accepted_phase("pcb", "c"))["ok"]
 
 
 def test_resolve_asset_preserves_local_path_and_rejects_url_extension() -> None:
@@ -149,13 +304,13 @@ def test_project_transport_wrappers(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     monkeypatch.setattr(server.projects, "trace_net", lambda session, net: Dump({"net": net}))
     monkeypatch.setattr(server.projects, "run_erc", lambda session: Dump({"erc": True}))
     monkeypatch.setattr(server.projects, "run_drc", lambda session: Dump({"drc": True}))
-    assert server.detect_kicad()["detected"]
-    assert server.open_project(str(tmp_path))["path"] == str(tmp_path)
-    assert server.get_project_summary("s")["session"] == "s"
-    assert server.analyze_schematic("s")["session"] == "s"
-    assert server.trace_net("s", "VCC")["net"] == "VCC"
-    assert server.run_erc("s")["erc"]
-    assert server.run_drc("s")["drc"]
+    assert call(server.detect_kicad())["detected"]
+    assert call(server.open_project(str(tmp_path)))["path"] == str(tmp_path)
+    assert call(server.get_project_summary("s"))["session"] == "s"
+    assert call(server.analyze_schematic("s"))["session"] == "s"
+    assert call(server.trace_net("s", "VCC"))["net"] == "VCC"
+    assert call(server.run_erc("s"))["erc"]
+    assert call(server.run_drc("s"))["drc"]
 
 
 def test_pcb_rule_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,11 +338,11 @@ def test_pcb_rule_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(server.pcb_rules, "apply", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_rules, "rollback", lambda *args, **kwargs: Dump())
-    assert server.analyze_pcb_constraints("s")["analysis"]
-    serialized = server.propose_design_rules("s", {}, [])
+    assert call(server.analyze_pcb_constraints("s"))["analysis"]
+    serialized = call(server.propose_design_rules("s", {}, []))
     assert serialized["classes"][0]["name"] == "SIGNAL"
-    assert server.prepare_pcb_rule_change("s", rules.model_dump(mode="json"))["ok"]
-    assert server.validate_pcb_rule_change("c")["validation"]["valid"]
+    assert call(server.prepare_pcb_rule_change("s", rules.model_dump(mode="json")))["ok"]
+    assert call(server.validate_pcb_rule_change("c"))["validation"]["valid"]
     assert server.apply_pcb_rule_change("c", True, True)["ok"]
     assert server.rollback_pcb_rule_change("c", True, True)["ok"]
 
@@ -225,15 +380,15 @@ def test_pcb_design_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(server.pcb_grounding, "apply", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_grounding, "rollback", lambda *args, **kwargs: Dump())
-    assert server.get_pcb_summary("s")["summary"]
-    assert server.inspect_pcb_net("s", "GND")["net"] == "GND"
-    assert server.get_footprint_placement("s", "R1")["reference"] == "R1"
-    assert server.analyze_placement("s")["score"] == 100
+    assert call(server.get_pcb_summary("s"))["summary"]
+    assert call(server.inspect_pcb_net("s", "GND"))["net"] == "GND"
+    assert call(server.get_footprint_placement("s", "R1"))["reference"] == "R1"
+    assert call(server.analyze_placement("s"))["score"] == 100
     request = {
         "references": ["R1"],
         "region": {"min_x_mm": 0, "min_y_mm": 0, "max_x_mm": 10, "max_y_mm": 10},
     }
-    assert server.propose_component_placement("s", request)["ok"]
+    assert call(server.propose_component_placement("s", request))["ok"]
     operation = {"reference": "R1", "x_mm": 5, "y_mm": 5}
     assert server.prepare_placement_change("s", [operation])["ok"]
     assert server.validate_placement_change("c")["validation"]["valid"]
@@ -298,11 +453,11 @@ def test_pcb_routing_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(server.pcb_finalization, "validate", lambda *args: Dump())
     monkeypatch.setattr(server.pcb_finalization, "apply", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_finalization, "report", lambda *args: Dump())
-    assert server.get_routing_backend_status()["available"]
-    assert server.get_connectivity_metrics("a" * 32)["ok"]
-    assert not server.analyze_unrouted_nets("s")["complete"]
+    assert call(server.get_routing_backend_status())["available"]
+    assert call(server.get_connectivity_metrics("a" * 32))["ok"]
+    assert not call(server.analyze_unrouted_nets("s"))["complete"]
     request = {"nets": ["GND"], "default_track_width_mm": 0.25}
-    assert server.propose_pcb_routing("s", request)["ok"]
+    assert call(server.propose_pcb_routing("s", request))["ok"]
     plan = {
         "session_id": "s",
         "request": request,
@@ -333,7 +488,7 @@ def test_pcb_routing_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None
     assert server.rollback_routing_change("c", True, True)["ok"]
     assert server.restore_routing_snapshot("s", "a" * 32, True, True)["ok"]
     assert server.get_routing_change_summary("c")["ok"]
-    assert server.assess_pcb_readiness("s")["ok"]
+    assert call(server.assess_pcb_readiness("s"))["ok"]
     assert server.prepare_pcb_finalization("s", request)["ok"]
     assert server.validate_pcb_finalization("c")["ok"]
     assert server.apply_pcb_finalization("c", True, True)["ok"]
@@ -351,11 +506,11 @@ def test_sourcing_transport_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(server.sourcing, "alternatives", lambda *args, **kwargs: (part("C2"),))
     serialized = candidate.model_dump(mode="json")
-    assert server.search_components("buck", {}, 10)[0]["lcsc"] == "C1"
-    assert server.get_component_details("C1")["mpn"] == "M1"
-    assert server.compare_components([serialized], {}, 10)[0]["score"] == 1
-    assert server.find_alternatives("C1", {}, 10)[0]["lcsc"] == "C2"
-    assert server.estimate_component_cost("C1", 10)["component_cost"] == 1
+    assert call(server.search_components("buck", {}, 10))[0]["lcsc"] == "C1"
+    assert call(server.get_component_details("C1"))["mpn"] == "M1"
+    assert call(server.compare_components([serialized], {}, 10))[0]["score"] == 1
+    assert call(server.find_alternatives("C1", {}, 10))[0]["lcsc"] == "C2"
+    assert call(server.estimate_component_cost("C1", 10))["component_cost"] == 1
 
 
 def test_asset_and_change_transport_wrappers(
@@ -367,7 +522,7 @@ def test_asset_and_change_transport_wrappers(
         server.assets, "import_bundle", lambda root, bundle: Dump({"lcsc": bundle.lcsc})
     )
     assert (
-        server.import_component_assets("s", "C1", "CB", "a.kicad_sym", "a.kicad_mod")["lcsc"]
+        call(server.import_component_assets("s", "C1", "CB", "a.kicad_sym", "a.kicad_mod"))["lcsc"]
         == "C1"
     )
     monkeypatch.setattr(server.changes, "prepare", lambda session_id, operations: Dump())
@@ -379,8 +534,8 @@ def test_asset_and_change_transport_wrappers(
         "target": "VCC",
         "parameters": {"text": "VCC", "x": 1, "y": 2},
     }
-    assert server.prepare_schematic_change("s", [operation])["ok"]
-    assert server.validate_change("c")["ok"]
+    assert call(server.prepare_schematic_change("s", [operation]))["ok"]
+    assert call(server.validate_change("c"))["ok"]
     assert server.apply_change("c", True, True)["ok"]
     assert server.rollback_change("c", True, True)["ok"]
 
@@ -405,13 +560,13 @@ def test_bom_transport_wrappers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         "export_bom",
         lambda lines, destination, output_format: destination,
     )
-    result = server.generate_bom("s", "json", "bom.json")
+    result = call(server.generate_bom("s", "json", "bom.json"))
     assert result["exported"] == [str(tmp_path / "copperbrain-output" / "bom" / "bom.json")]
-    costs = server.estimate_bom_cost("s", [10, 10])
+    costs = call(server.estimate_bom_cost("s", [10, 10]))
     assert costs[0]["component_cost"] == 1
 
     monkeypatch.setattr(server.projects, "summary", lambda session: Dump())
     monkeypatch.setattr(server, "generate_bom_lines", lambda summary: (line,))
     monkeypatch.setattr(server.sourcing, "alternatives", lambda *args, **kwargs: (part("C2"),))
-    substitutions = server.suggest_bom_substitutions("s", RequirementSet().model_dump(), 10)
+    substitutions = call(server.suggest_bom_substitutions("s", RequirementSet().model_dump(), 10))
     assert substitutions[0]["alternatives"][0]["lcsc"] == "C2"

@@ -86,6 +86,27 @@ Run the stdio MCP server with `uv run copperbrain`.
 
 Run the non-destructive offline demo with `uv run python scripts/run_demo.py`.
 
+## MCP client contract
+
+Every tool publishes a complete JSON Schema for its arguments. Structured requests such as
+`request`, `rule_set`, `spec`, `requirements`, and `operations` expose the underlying Pydantic
+model — its fields, enumerations, bounds, and defaults — instead of a free-form object, so a client
+can construct them without guessing. Fixed vocabularies (`change_kind`, `phase`, `output_format`,
+layer and strategy choices) are enumerations, and quantities and limits carry their real bounds.
+
+Each tool also publishes a human-readable title and behavior hints: `readOnlyHint` for the analysis
+and proposal tools, `destructiveHint` for the three acceptances and `rollback_accepted_phase`,
+`idempotentHint`, and `openWorldHint` for tools that reach the JLCPCB/LCSC catalog or download
+assets. The server advertises the gated workflow in its `initialize` instructions.
+
+Refusals keep their structure end to end: the stable error code, message, actionable hint, and
+details all reach the client, so failures never have to be recovered from log text.
+
+Handlers are dispatched onto a worker thread and serialized through a single token. KiCad CLI runs,
+routing candidates, and catalog downloads therefore never block the stdio loop — the server keeps
+answering pings and cancellations for the whole run — while shared sessions and change-set
+workspaces are still touched by one operation at a time.
+
 ## Three acceptance gates
 
 The public MCP exposes exactly three tools that accept a validated mutation:

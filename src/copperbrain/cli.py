@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from copperbrain.adapters.repository_updates import (
     GitRepositoryUpdateAdapter,
     RepositoryUpdateAdapterError,
 )
+from copperbrain.errors import CopperbrainError
 from copperbrain.services.updates import RepositoryUpdateService, UpdateRefusal
 
 
@@ -56,16 +58,38 @@ def _run_update() -> int:
     return 0
 
 
+def _load_server() -> Callable[[], None]:
+    from copperbrain.server import main as run_server
+
+    return run_server
+
+
+def _run_server(load: Callable[[], Callable[[], None]] = _load_server) -> int:
+    """Report a refused startup as one actionable line instead of an MCP handshake timeout.
+
+    Diagnostics go to stderr only; stdout carries the JSON-RPC stream.
+    """
+    try:
+        run_server = load()
+    except CopperbrainError as exc:
+        print(
+            f"Copperbrain cannot start [{exc.error.code.value}]: {exc.error.message}",
+            file=sys.stderr,
+        )
+        if exc.error.actionable_hint:
+            print(f"Next step: {exc.error.actionable_hint}", file=sys.stderr)
+        return 1
+    run_server()
+    return 0
+
+
 def main() -> None:
     """Run the MCP server by default or an explicit maintenance command."""
     parser = _build_parser()
     args = parser.parse_args()
     if args.command == "update":
         raise SystemExit(_run_update())
-
-    from copperbrain.server import main as run_server
-
-    run_server()
+    raise SystemExit(_run_server())
 
 
 if __name__ == "__main__":

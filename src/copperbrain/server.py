@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import json
 import urllib.parse
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
+import anyio
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
-from pydantic import TypeAdapter
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field, TypeAdapter
 
 from copperbrain.adapters.downloads import DownloadAdapter
 from copperbrain.adapters.jlc_catalog import configured_catalog
@@ -57,7 +65,27 @@ from copperbrain.services.sourcing import (
     estimate_component_cost as estimate_one_component,
 )
 
-mcp = FastMCP("Copperbrain")
+INSTRUCTIONS = """\
+Copperbrain performs safe, evidence-backed KiCad 10 work on a local project.
+
+Workflow: open_project first; every later tool needs its session_id. Inspect and analyze before
+proposing anything. Mutations always follow prepare -> review the returned preview and risks ->
+validate -> accept.
+
+There are exactly three acceptance gates, and each one needs explicit user consent for
+`confirmed`: accept_schematic (scaffold or schematic), accept_design_rules (widths, clearances,
+vias, netclasses), and accept_pcb (one aggregate placement + grounding + routing change set built
+by prepare_pcb_acceptance). Never pass confirmed=true on your own initiative, and only pass
+editor_closed=true after the user has saved and closed the relevant KiCad editor.
+
+rollback_accepted_phase is an explicit recovery command, not a fourth gate.
+
+Costs are component-only: they exclude PCB, assembly, stencil, shipping, taxes, and duties. A
+DRC-clean, fully connected board is not a production-ready board; assess_pcb_readiness lists the
+engineering gates that remain unassessed.
+"""
+
+mcp = FastMCP("Copperbrain", instructions=INSTRUCTIONS)
 settings = Settings.from_environment()
 projects = ProjectService()
 project_creation = ProjectCreationService(settings.data_dir)
@@ -95,6 +123,73 @@ _ASSET_DOWNLOADS = {
     "datasheet": ({".pdf"}, ("application/pdf",)),
 }
 
+_Parameters = ParamSpec("_Parameters")
+_Result = TypeVar("_Result")
+
+#: KiCad CLI runs, routing backends, and catalog downloads block for minutes. They are executed on
+#: a worker thread so the stdio loop keeps answering pings and cancellations, and serialized
+#: through one token so shared sessions and change-set workspaces keep their current semantics.
+_HANDLER_LIMITER = anyio.CapacityLimiter(1)
+
+Quantity = Annotated[int, Field(ge=1, description="Board or component quantity")]
+BomFormat = Literal["json", "csv", "markdown"]
+SchematicChangeKind = Literal["project_creation", "schematic"]
+AcceptedPhase = Literal["project_creation", "schematic", "design_rules", "pcb"]
+
+
+def structured_message(error: CopperbrainError) -> str:
+    """Flatten a structured error into one line so MCP clients keep code, hint, and details."""
+    payload = error.error
+    parts = [f"{payload.code.value}: {payload.message}"]
+    if payload.actionable_hint:
+        parts.append(f"next step: {payload.actionable_hint}")
+    if payload.details:
+        parts.append(f"details: {json.dumps(payload.details, sort_keys=True, default=str)}")
+    return " | ".join(parts)
+
+
+def _guarded(call: Callable[[], _Result]) -> _Result:
+    try:
+        return call()
+    except CopperbrainError as exc:
+        raise ToolError(structured_message(exc)) from exc
+
+
+def tool(
+    *,
+    title: str,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+) -> Callable[
+    [Callable[_Parameters, _Result]], Callable[_Parameters, Coroutine[Any, Any, _Result]]
+]:
+    """Publish a blocking handler as an async MCP tool with explicit client-side hints."""
+
+    def decorator(
+        handler: Callable[_Parameters, _Result],
+    ) -> Callable[_Parameters, Coroutine[Any, Any, _Result]]:
+        @functools.wraps(handler)
+        async def dispatch(*args: _Parameters.args, **kwargs: _Parameters.kwargs) -> _Result:
+            call = functools.partial(_guarded, functools.partial(handler, *args, **kwargs))
+            return await anyio.to_thread.run_sync(call, limiter=_HANDLER_LIMITER)
+
+        mcp.add_tool(
+            dispatch,
+            title=title,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=read_only,
+                destructiveHint=destructive,
+                idempotentHint=idempotent,
+                openWorldHint=open_world,
+            ),
+        )
+        return dispatch
+
+    return decorator
+
 
 def _resolve_asset(value: str, kind: str) -> Path:
     parsed = urllib.parse.urlparse(value)
@@ -111,14 +206,19 @@ def _resolve_asset(value: str, kind: str) -> Path:
     return downloads.download(value, destination, allowed_content_types=content_types)
 
 
-@mcp.tool()
+@tool(title="Accept schematic phase", destructive=True)
 def accept_schematic(
     change_set_id: str,
-    change_kind: str,
+    change_kind: SchematicChangeKind,
     confirmed: bool,
     editor_closed: bool = True,
 ) -> dict[str, object]:
-    """First and only schematic-phase acceptance, including optional project creation."""
+    """First and only schematic-phase acceptance, including optional project creation.
+
+    Applies a change set prepared by prepare_project_creation or prepare_schematic_change after
+    the user reviewed its preview. Set confirmed only on explicit user consent, and editor_closed
+    only once the user has saved and closed the KiCad schematic editor.
+    """
     if change_kind == "project_creation":
         return project_creation.apply(change_set_id, confirmed=confirmed).model_dump(mode="json")
     if change_kind == "schematic":
@@ -133,13 +233,17 @@ def accept_schematic(
     )
 
 
-@mcp.tool()
+@tool(title="Accept design rules", destructive=True)
 def accept_design_rules(
     change_set_id: str,
     confirmed: bool,
     editor_closed: bool,
 ) -> dict[str, object]:
-    """Second and only design-rule acceptance for widths, clearances, vias, and assignments."""
+    """Second and only design-rule acceptance for widths, clearances, vias, and assignments.
+
+    Applies a change set prepared by prepare_pcb_rule_change and rechecked with
+    validate_pcb_rule_change. Requires explicit user consent and a saved, closed KiCad editor.
+    """
     return pcb_rules.apply(
         change_set_id,
         confirmed=confirmed,
@@ -147,29 +251,43 @@ def accept_design_rules(
     ).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Prepare aggregate PCB change")
 def prepare_pcb_acceptance(
     session_id: str,
-    request: dict[str, object],
+    request: PcbPhaseRequest,
 ) -> dict[str, object]:
-    """Compose placement, grounding, and reviewed routing batches into one PCB preview."""
+    """Compose placement, grounding, and reviewed routing batches into one PCB preview.
+
+    Mutates only a private workspace and republishes the project's pcb preview; the board itself
+    is untouched until accept_pcb. Route in small homogeneous batches rather than one whole-board
+    request, and keep high-current, high-voltage, differential, and timing-critical nets out of
+    generic batches.
+    """
     normalized = PcbPhaseRequest.model_validate(request)
     return pcb_phase.prepare(session_id, normalized).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Validate aggregate PCB change", read_only=True, idempotent=True)
 def validate_pcb_acceptance(change_set_id: str) -> dict[str, object]:
-    """Revalidate the complete aggregate PCB workspace before its single acceptance."""
+    """Revalidate the complete aggregate PCB workspace before its single acceptance.
+
+    Reparses the private workspace and reruns DRC without touching the project. Call this
+    immediately before accept_pcb, especially after an MCP restart.
+    """
     return pcb_phase.validate(change_set_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Accept PCB phase", destructive=True)
 def accept_pcb(
     change_set_id: str,
     confirmed: bool,
     editor_closed: bool,
 ) -> dict[str, object]:
-    """Third and final acceptance atomically applies placement, grounding, and routing."""
+    """Third and final acceptance atomically applies placement, grounding, and routing.
+
+    Requires explicit user consent and a saved, closed KiCad PCB editor. A restorable snapshot is
+    kept for rollback_accepted_phase.
+    """
     return pcb_phase.apply(
         change_set_id,
         confirmed=confirmed,
@@ -177,13 +295,17 @@ def accept_pcb(
     ).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Roll back an accepted phase", destructive=True)
 def rollback_accepted_phase(
-    phase: str,
+    phase: AcceptedPhase,
     change_set_id: str,
     editor_closed: bool = True,
 ) -> dict[str, object]:
-    """Explicit recovery command; invoking it is the rollback confirmation, not a fourth gate."""
+    """Explicit recovery command; invoking it is the rollback confirmation, not a fourth gate.
+
+    Restores the byte-exact snapshot captured when the named phase was accepted. Only invoke it
+    when the user asked to undo that phase.
+    """
     if phase == "project_creation":
         return project_creation.rollback(change_set_id, confirmed=True).model_dump(mode="json")
     if phase == "schematic":
@@ -210,20 +332,27 @@ def rollback_accepted_phase(
     )
 
 
-@mcp.tool()
+@tool(title="Detect KiCad installation", read_only=True, idempotent=True)
 def detect_kicad() -> dict[str, object]:
-    """Detect KiCad versions, CLI paths, user data directories, and JLC plugins."""
+    """Detect KiCad versions, CLI paths, user data directories, and JLC plugins.
+
+    Call this before any project work to confirm which capabilities are actually available.
+    """
     return detect_kicad_service().model_dump(mode="json")
 
 
-@mcp.tool()
-def prepare_project_creation(parent: str, spec: dict[str, object]) -> dict[str, object]:
-    """Create and validate a private empty-project preview without applying source files."""
+@tool(title="Prepare project creation")
+def prepare_project_creation(parent: str, spec: ProjectCreationSpec) -> dict[str, object]:
+    """Create and validate a private empty-project preview without applying source files.
+
+    `parent` must be an existing directory; the new project is only previewed until
+    accept_schematic is called with change_kind="project_creation".
+    """
     normalized = ProjectCreationSpec.model_validate(spec)
     return project_creation.prepare(Path(parent), normalized).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Validate project creation", read_only=True, idempotent=True)
 def validate_project_creation(change_set_id: str) -> dict[str, object]:
     """Revalidate an empty-project scaffold in its private workspace."""
     return project_creation.validate(change_set_id).model_dump(mode="json")
@@ -239,55 +368,68 @@ def rollback_project_creation(change_set_id: str, confirmed: bool) -> dict[str, 
     return project_creation.rollback(change_set_id, confirmed=confirmed).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Open KiCad project", read_only=True, idempotent=True)
 def open_project(path: str) -> dict[str, object]:
-    """Open a KiCad project read-only and capture hashes for safe later changes."""
+    """Open a KiCad project read-only and capture hashes for safe later changes.
+
+    Accepts a project directory containing exactly one .kicad_pro file, or that file itself.
+    Returns the session_id every other project tool requires. Generated copperbrain-output copies
+    are rejected as source roots.
+    """
     return projects.open_project(Path(path)).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Get project summary", read_only=True, idempotent=True)
 def get_project_summary(session_id: str) -> dict[str, object]:
     """Return sheets, components, electrical nets, and power symbols."""
     return projects.summary(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Analyze schematic", read_only=True, idempotent=True)
 def analyze_schematic(session_id: str) -> dict[str, object]:
     """Return deterministic, evidence-backed schematic observations."""
     return projects.analyze(session_id)
 
 
-@mcp.tool()
+@tool(title="Trace net", read_only=True, idempotent=True)
 def trace_net(session_id: str, net_name: str) -> dict[str, object]:
-    """Trace every pin KiCad assigns to an exact net name."""
+    """Trace every pin KiCad assigns to an exact net name.
+
+    Net names are matched exactly; take them from get_project_summary rather than guessing.
+    """
     return projects.trace_net(session_id, net_name).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Run ERC", read_only=True, idempotent=True)
 def run_erc(session_id: str) -> dict[str, object]:
     """Run KiCad ERC and normalize violations without touching project files."""
     return projects.run_erc(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Run DRC", read_only=True, idempotent=True)
 def run_drc(session_id: str) -> dict[str, object]:
     """Run KiCad PCB DRC read-only and return normalized violations."""
     return projects.run_drc(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Analyze PCB constraints", read_only=True, idempotent=True)
 def analyze_pcb_constraints(session_id: str) -> dict[str, object]:
     """Inspect existing netclasses and classify nets using deterministic evidence."""
     return pcb_rules.analyze(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Propose design rules", read_only=True, idempotent=True)
 def propose_design_rules(
     session_id: str,
-    manufacturing_profile: dict[str, object],
-    net_requirements: list[dict[str, object]] | None = None,
+    manufacturing_profile: ManufacturingProfile,
+    net_requirements: list[NetRuleRequirement] | None = None,
 ) -> dict[str, object]:
-    """Propose typed, footprint-aware netclass and local fanout rules."""
+    """Propose typed, footprint-aware netclass and local fanout rules.
+
+    Returns a rule set to review and then hand to prepare_pcb_rule_change. High-current rules need
+    a current or a reviewed width, and high-voltage rules need a reviewed clearance: roles are
+    never inferred from net names alone.
+    """
     profile = ManufacturingProfile.model_validate(manufacturing_profile)
     requirements = tuple(
         TypeAdapter(list[NetRuleRequirement]).validate_python(net_requirements or [])
@@ -295,17 +437,20 @@ def propose_design_rules(
     return pcb_rules.propose(session_id, profile, requirements).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Prepare PCB rule change")
 def prepare_pcb_rule_change(
     session_id: str,
-    rule_set: dict[str, object],
+    rule_set: PcbRuleSet,
 ) -> dict[str, object]:
-    """Render typed PCB rules in a private workspace, preview them, and run DRC."""
+    """Render typed PCB rules in a private workspace, preview them, and run DRC.
+
+    Raw .kicad_dru text is never accepted. The project is untouched until accept_design_rules.
+    """
     normalized = PcbRuleSet.model_validate(rule_set)
     return pcb_rules.prepare(session_id, normalized).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Validate PCB rule change", read_only=True, idempotent=True)
 def validate_pcb_rule_change(change_set_id: str) -> dict[str, object]:
     """Revalidate generated project/rule files and rerun temporary PCB DRC."""
     validation, drc = pcb_rules.validate(change_set_id)
@@ -337,33 +482,41 @@ def rollback_pcb_rule_change(
     ).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Get PCB summary", read_only=True, idempotent=True)
 def get_pcb_summary(session_id: str) -> dict[str, object]:
     """Inspect board outline, footprints, nets, tracks, vias, zones, and IPC availability."""
     return pcb_design.summary(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Inspect PCB net", read_only=True, idempotent=True)
 def inspect_pcb_net(session_id: str, net_name: str) -> dict[str, object]:
     """Return PCB pads, references, routed length, vias, and layers for one exact net."""
     return pcb_design.inspect_net(session_id, net_name).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Get footprint placement", read_only=True, idempotent=True)
 def get_footprint_placement(session_id: str, reference: str) -> dict[str, object]:
     """Return the exact position, rotation, layer, lock state, and bounds of a footprint."""
     return pcb_design.footprint(session_id, reference).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Analyze placement", read_only=True, idempotent=True)
 def analyze_placement(session_id: str) -> dict[str, object]:
-    """Report placement safety, ratsnest, envelope, compactness, and side metrics."""
+    """Report placement safety, ratsnest, envelope, compactness, and side metrics.
+
+    Run this before routing; a structurally poor placement is worth fixing rather than routing
+    around.
+    """
     return pcb_design.analyze_placement(session_id).model_dump(mode="json")
 
 
-@mcp.tool()
-def propose_component_placement(session_id: str, request: dict[str, object]) -> dict[str, object]:
-    """Propose connectivity-aware compact positions, rotations, and guarded PCB sides."""
+@tool(title="Propose component placement", read_only=True, idempotent=True)
+def propose_component_placement(session_id: str, request: PlacementRequest) -> dict[str, object]:
+    """Propose connectivity-aware compact positions, rotations, and guarded PCB sides.
+
+    Returns placement operations to review and then feed to prepare_pcb_acceptance; nothing is
+    written here.
+    """
     normalized = PlacementRequest.model_validate(request)
     return pcb_design.propose(session_id, normalized).model_dump(mode="json")
 
@@ -442,27 +595,42 @@ def export_pcb_preview(session_id: str) -> dict[str, object]:
     return {"preview_pdf": str(pcb_design.export_preview(session_id))}
 
 
-@mcp.tool()
+@tool(title="Get routing backend status", read_only=True, idempotent=True)
 def get_routing_backend_status() -> dict[str, object]:
-    """Report managed KiCadRoutingTools, Rust core, and KiCad bridge availability."""
+    """Report managed KiCadRoutingTools, Rust core, and KiCad bridge availability.
+
+    Check this before planning routing: when the backend is unavailable there is no fallback.
+    """
     return pcb_routing.backend_status().model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Get connectivity metrics", read_only=True, idempotent=True)
 def get_connectivity_metrics(run_id: str) -> dict[str, object]:
-    """Return a sanitized optimization summary for one private connectivity run."""
+    """Return a sanitized optimization summary for one private connectivity run.
+
+    Run identifiers come from the prepared change sets; metrics are operational evidence, never
+    project input.
+    """
     return pcb_routing.metrics_for_run(run_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Analyze unrouted nets", read_only=True, idempotent=True)
 def analyze_unrouted_nets(session_id: str, net_names: list[str] | None = None) -> dict[str, object]:
-    """Find electrically disconnected pad groups from typed PCB geometry."""
+    """Find electrically disconnected pad groups from typed PCB geometry.
+
+    Record this connectivity baseline before every routing attempt. Omit net_names to analyze the
+    whole board.
+    """
     return pcb_routing.analyze(session_id, tuple(net_names or [])).model_dump(mode="json")
 
 
-@mcp.tool()
-def propose_pcb_routing(session_id: str, request: dict[str, object]) -> dict[str, object]:
-    """Propose deterministic, netclass-aware track and via operations for open connections."""
+@tool(title="Propose PCB routing", read_only=True, idempotent=True)
+def propose_pcb_routing(session_id: str, request: RoutingRequest) -> dict[str, object]:
+    """Propose deterministic, netclass-aware track and via operations for open connections.
+
+    Returns a plan to review; nothing is written. Pass an explicit, nonempty, homogeneous set of
+    nets rather than routing the whole board at once.
+    """
     normalized = RoutingRequest.model_validate(request)
     return pcb_routing.propose(session_id, normalized).model_dump(mode="json")
 
@@ -521,9 +689,13 @@ def get_routing_change_summary(change_set_id: str) -> dict[str, object]:
     return pcb_routing.review(change_set_id).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Assess PCB readiness", read_only=True, idempotent=True)
 def assess_pcb_readiness(session_id: str) -> dict[str, object]:
-    """Separate electrical validation from unassessed production engineering gates."""
+    """Separate electrical validation from unassessed production engineering gates.
+
+    A connected, DRC-accepted board is not certified for SI, PI, EMC, thermal, impedance,
+    stackup, DFM, assembly, or compliance. Report the unassessed gates rather than hiding them.
+    """
     return pcb_finalization.assess(session_id).model_dump(mode="json")
 
 
@@ -591,15 +763,19 @@ def rollback_pcb_layout_change(
     ).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Search components", read_only=True, open_world=True)
 def search_components(
     query: str,
-    requirements: dict[str, object],
-    quantity: int,
-    limit: int = 5,
+    requirements: RequirementSet,
+    quantity: Quantity,
+    limit: Annotated[int, Field(ge=1, le=5)] = 5,
     refresh: bool = False,
 ) -> list[dict[str, object]]:
-    """Search, hard-filter, and deterministically rank at most five JLC candidates."""
+    """Search, hard-filter, and deterministically rank at most five JLC candidates.
+
+    Requirement values are hard filters, not preferences: sourcing.min_stock, sourcing.category,
+    sourcing.manufacturer, and mechanical.package exclude non-matching parts outright.
+    """
     normalized = RequirementSet.model_validate(requirements)
     return [
         item.model_dump(mode="json")
@@ -609,29 +785,32 @@ def search_components(
     ]
 
 
-@mcp.tool()
+@tool(title="Get component details", read_only=True, idempotent=True, open_world=True)
 def get_component_details(lcsc: str) -> dict[str, object]:
     """Return normalized catalog details with source and retrieval timestamp."""
     return sourcing.details(lcsc).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Compare components", read_only=True, idempotent=True)
 def compare_components(
-    candidates: list[dict[str, object]],
-    requirements: dict[str, object],
-    quantity: int,
+    candidates: Annotated[list[ComponentCandidate], Field(min_length=1, max_length=5)],
+    requirements: RequirementSet,
+    quantity: Quantity,
 ) -> list[dict[str, object]]:
-    """Compare up to five candidates using the deterministic scoring matrix."""
+    """Compare up to five candidates using the deterministic scoring matrix.
+
+    Pass candidates returned by search_components or find_alternatives unchanged.
+    """
     normalized_candidates = tuple(TypeAdapter(list[ComponentCandidate]).validate_python(candidates))
     normalized_requirements = RequirementSet.model_validate(requirements)
     return list(sourcing.compare(normalized_candidates, normalized_requirements, quantity=quantity))
 
 
-@mcp.tool()
+@tool(title="Find alternatives", read_only=True, open_world=True)
 def find_alternatives(
     lcsc: str,
-    requirements: dict[str, object],
-    quantity: int,
+    requirements: RequirementSet,
+    quantity: Quantity,
 ) -> list[dict[str, object]]:
     """Find ranked alternatives and explicitly exclude the source component."""
     normalized = RequirementSet.model_validate(requirements)
@@ -641,13 +820,16 @@ def find_alternatives(
     ]
 
 
-@mcp.tool()
-def estimate_component_cost(lcsc: str, quantity: int) -> dict[str, object]:
-    """Estimate component-only cost at one requested quantity."""
+@tool(title="Estimate component cost", read_only=True, idempotent=True, open_world=True)
+def estimate_component_cost(lcsc: str, quantity: Quantity) -> dict[str, object]:
+    """Estimate component-only cost at one requested quantity.
+
+    Excludes PCB, assembly, stencil, shipping, taxes, and duties.
+    """
     return estimate_one_component(sourcing.details(lcsc), quantity)
 
 
-@mcp.tool()
+@tool(title="Import component assets", idempotent=True, open_world=True)
 def import_component_assets(
     session_id: str,
     lcsc: str,
@@ -657,7 +839,11 @@ def import_component_assets(
     model_3d: str | None = None,
     datasheet: str | None = None,
 ) -> dict[str, object]:
-    """Import a resolved local asset bundle atomically and idempotently."""
+    """Import a resolved local asset bundle atomically and idempotently.
+
+    Each asset is either a local path or an HTTPS URL on the configured host allowlist whose
+    extension matches its kind (.kicad_sym, .kicad_mod, .step/.stp/.wrl, .pdf).
+    """
     session = projects.get_session(session_id)
     bundle = ComponentAssetBundle(
         lcsc=lcsc,
@@ -670,17 +856,21 @@ def import_component_assets(
     return assets.import_bundle(session.root, bundle).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Prepare schematic change")
 def prepare_schematic_change(
     session_id: str,
-    operations: list[dict[str, object]],
+    operations: Annotated[list[ChangeOperation], Field(min_length=1)],
 ) -> dict[str, object]:
-    """Prepare semantic operations in a temporary workspace and return preview/risks."""
+    """Prepare semantic operations in a temporary workspace and return preview/risks.
+
+    Never write KiCad S-expressions: only these typed operations are accepted. The project is
+    untouched until accept_schematic.
+    """
     normalized = tuple(TypeAdapter(list[ChangeOperation]).validate_python(operations))
     return changes.prepare(session_id, normalized).model_dump(mode="json")
 
 
-@mcp.tool()
+@tool(title="Validate schematic change", read_only=True, idempotent=True)
 def validate_change(change_set_id: str) -> dict[str, object]:
     """Revalidate a prepared change in its temporary workspace."""
     return changes.validate(change_set_id).model_dump(mode="json")
@@ -720,13 +910,17 @@ def _bom_with_catalog(session_id: str, quantities: tuple[int, ...]) -> tuple[Bom
     return enrich_bom(lines, candidates, quantities)
 
 
-@mcp.tool()
+@tool(title="Generate BOM", idempotent=True, open_world=True)
 def generate_bom(
     session_id: str,
-    output_format: str | None = None,
+    output_format: BomFormat | None = None,
     destination: str | None = None,
 ) -> dict[str, object]:
-    """Generate a BOM and always export it below the opened project's output folder."""
+    """Generate a BOM and always export it below the opened project's output folder.
+
+    Omit output_format to write JSON, CSV, and Markdown at once. `destination` is a bare filename
+    below copperbrain-output/bom/, never an external path, and requires a matching output_format.
+    """
     lines = _bom_with_catalog(session_id, (1, 10, 100))
     if destination and not output_format:
         raise CopperbrainError(
@@ -754,21 +948,30 @@ def generate_bom(
     }
 
 
-@mcp.tool()
-def estimate_bom_cost(session_id: str, quantities: list[int]) -> list[dict[str, object]]:
-    """Estimate component-only BOM totals for requested board quantities."""
+@tool(title="Estimate BOM cost", read_only=True, idempotent=True, open_world=True)
+def estimate_bom_cost(
+    session_id: str,
+    quantities: Annotated[list[Quantity], Field(min_length=1)],
+) -> list[dict[str, object]]:
+    """Estimate component-only BOM totals for requested board quantities.
+
+    Excludes PCB, assembly, stencil, shipping, taxes, and duties.
+    """
     normalized = tuple(sorted(set(quantities)))
     lines = _bom_with_catalog(session_id, normalized)
     return [estimate_bom(lines, quantity).model_dump(mode="json") for quantity in normalized]
 
 
-@mcp.tool()
+@tool(title="Suggest BOM substitutions", read_only=True, open_world=True)
 def suggest_bom_substitutions(
     session_id: str,
-    requirements: dict[str, object],
-    quantity: int,
+    requirements: RequirementSet,
+    quantity: Quantity,
 ) -> list[dict[str, object]]:
-    """Return catalog alternatives for each BOM line that has an LCSC identifier."""
+    """Return catalog alternatives for each BOM line that has an LCSC identifier.
+
+    One catalog search runs per identified line, so this is slow on large BOMs.
+    """
     normalized = RequirementSet.model_validate(requirements)
     suggestions: list[dict[str, object]] = []
     for line in generate_bom_lines(projects.summary(session_id)):
