@@ -7,8 +7,6 @@ from copperbrain.adapters.schematic_readability import analyze_schematic_readabi
 from copperbrain.models import ComponentCandidate
 from copperbrain.services.reference_design import bldc_schematic_readability_operations
 
-BENCHMARK = Path("benchmark_bldc_drv8311/benchmark_bldc_drv8311.kicad_sch")
-
 
 def _driver() -> ComponentCandidate:
     return ComponentCandidate(
@@ -21,12 +19,15 @@ def _driver() -> ComponentCandidate:
     )
 
 
-def test_bldc_readability_plan_improves_a_private_benchmark_copy(tmp_path: Path) -> None:
-    source_bytes = BENCHMARK.read_bytes()
-    temporary = tmp_path / BENCHMARK.name
+def test_bldc_readability_plan_improves_a_private_benchmark_copy(
+    tmp_path: Path, bldc_benchmark_schematic: Path
+) -> None:
+    benchmark = bldc_benchmark_schematic
+    source_bytes = benchmark.read_bytes()
+    temporary = tmp_path / benchmark.name
     temporary.write_bytes(source_bytes)
 
-    baseline = analyze_schematic_readability(BENCHMARK)
+    baseline = analyze_schematic_readability(benchmark)
     operations = bldc_schematic_readability_operations(_driver())
     SchematicApiAdapter().apply(temporary, operations)
     improved = analyze_schematic_readability(temporary)
@@ -43,4 +44,4 @@ def test_bldc_readability_plan_improves_a_private_benchmark_copy(tmp_path: Path)
     assert improved.wire_count == 98
     assert improved.occupied_width_mm > baseline.occupied_width_mm
     assert improved.occupied_height_mm > baseline.occupied_height_mm
-    assert BENCHMARK.read_bytes() == source_bytes
+    assert benchmark.read_bytes() == source_bytes

@@ -71,7 +71,9 @@ def test_real_kicad_summary_erc_change_and_rollback(tmp_path: Path) -> None:
     assert schematic.read_bytes() == original
 
 
-def test_real_adapter_supports_every_allowlisted_operation(tmp_path: Path) -> None:
+def test_real_adapter_supports_every_allowlisted_operation(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
     schematic = tmp_path / "demo.kicad_sch"
     shutil.copy2(FIXTURE / "demo.kicad_sch", schematic)
     adapter = SchematicApiAdapter()

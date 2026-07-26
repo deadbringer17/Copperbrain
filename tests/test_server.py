@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import threading
 from collections.abc import Coroutine
 from pathlib import Path
@@ -549,7 +550,7 @@ def test_bom_transport_wrappers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         unit_prices={10: 0.1},
         stock=100,
     )
-    monkeypatch.setattr(server, "_bom_with_catalog", lambda session, quantities: (line,))
+    monkeypatch.setattr(server, "_bom_with_catalog", lambda session, quantities: ((line,), ()))
     monkeypatch.setattr(
         server.projects,
         "get_session",
@@ -562,11 +563,105 @@ def test_bom_transport_wrappers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     )
     result = call(server.generate_bom("s", "json", "bom.json"))
     assert result["exported"] == [str(tmp_path / "copperbrain-output" / "bom" / "bom.json")]
+    assert result["catalog_failures"] == []
     costs = call(server.estimate_bom_cost("s", [10, 10]))
-    assert costs[0]["component_cost"] == 1
+    assert costs["estimates"][0]["component_cost"] == 1
+    assert costs["catalog_failures"] == []
 
     monkeypatch.setattr(server.projects, "summary", lambda session: Dump())
     monkeypatch.setattr(server, "generate_bom_lines", lambda summary: (line,))
     monkeypatch.setattr(server.sourcing, "alternatives", lambda *args, **kwargs: (part("C2"),))
-    substitutions = call(server.suggest_bom_substitutions("s", RequirementSet().model_dump(), 10))
-    assert substitutions[0]["alternatives"][0]["lcsc"] == "C2"
+    report = call(server.suggest_bom_substitutions("s", RequirementSet().model_dump(), 10))
+    assert report["suggestions"][0]["alternatives"][0]["lcsc"] == "C2"
+    assert report["truncated"] is False
+    assert report["sourced_line_count"] == 1
+
+
+def _bom_line(lcsc: str, reference: str) -> BomLine:
+    return BomLine(references=(reference,), quantity_per_board=1, value="10k", lcsc=lcsc)
+
+
+def test_unresolved_catalog_identifiers_are_reported_instead_of_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unpriced BOM line has to say why its identifier could not be resolved."""
+    lines = (_bom_line("C1", "R1"), _bom_line("C1", "R2"), _bom_line("C2", "R3"))
+    monkeypatch.setattr(server.projects, "summary", lambda session: Dump())
+    monkeypatch.setattr(server, "generate_bom_lines", lambda summary: lines)
+
+    attempts: list[str] = []
+
+    def details(lcsc: str) -> ComponentCandidate:
+        attempts.append(lcsc)
+        if lcsc == "C1":
+            raise CopperbrainError(
+                ErrorCode.NOT_FOUND,
+                "Component was not found in the catalog",
+                actionable_hint="Verify the LCSC identifier.",
+            )
+        return part(lcsc)
+
+    monkeypatch.setattr(server.sourcing, "details", details)
+    enriched, failures = server._bom_with_catalog("s", (1,))
+
+    assert attempts == ["C1", "C2"]
+    assert len(failures) == 1
+    assert failures[0].startswith("C1: not_found: Component was not found in the catalog")
+    assert "next step: Verify the LCSC identifier." in failures[0]
+    assert enriched[0].stock is None
+    assert enriched[2].stock == 100
+
+
+def test_bom_substitutions_are_bounded_and_survive_one_refused_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long BOM must not turn into an unbounded run of catalog searches."""
+    lines = tuple(_bom_line(f"C{index}", f"R{index}") for index in range(5))
+    monkeypatch.setattr(server.projects, "summary", lambda session: Dump())
+    monkeypatch.setattr(server, "generate_bom_lines", lambda summary: lines)
+
+    searched: list[str] = []
+
+    def alternatives(
+        lcsc: str, requirements: object, *, quantity: int
+    ) -> tuple[ComponentCandidate, ...]:
+        searched.append(lcsc)
+        if lcsc == "C1":
+            raise CopperbrainError(ErrorCode.NETWORK_ERROR, "Catalog search failed")
+        return (part("C99"),)
+
+    monkeypatch.setattr(server.sourcing, "alternatives", alternatives)
+    report = call(server.suggest_bom_substitutions("s", {}, 10, 3))
+
+    assert searched == ["C0", "C1", "C2"]
+    assert report["examined_line_count"] == 3
+    assert report["sourced_line_count"] == 5
+    assert report["truncated"] is True
+    assert [item["source_lcsc"] for item in report["suggestions"]] == ["C0", "C2"]
+    assert report["catalog_failures"] == ["C1: network_error: Catalog search failed"]
+
+
+def test_a_truncated_asset_cache_entry_is_downloaded_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        server, "settings", server.settings.model_copy(update={"cache_dir": tmp_path})
+    )
+    url = "https://lcsc.com/part.pdf"
+    cached = tmp_path / "downloads" / f"{hashlib.sha256(url.encode()).hexdigest()}.pdf"
+    cached.parent.mkdir(parents=True)
+    cached.touch()
+
+    downloaded: list[str] = []
+
+    def download(value: str, destination: Path, *, allowed_content_types: tuple[str, ...]) -> Path:
+        downloaded.append(value)
+        destination.write_bytes(b"%PDF-1.4")
+        return destination
+
+    monkeypatch.setattr(server.downloads, "download", download)
+    assert _resolve_asset(url, "datasheet") == cached
+    assert downloaded == [url]
+
+    assert _resolve_asset(url, "datasheet") == cached
+    assert downloaded == [url]

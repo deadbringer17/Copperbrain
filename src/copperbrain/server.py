@@ -201,9 +201,21 @@ def _resolve_asset(value: str, kind: str) -> Path:
         raise CopperbrainError(ErrorCode.INVALID_INPUT, "Asset URL has an unsupported extension")
     identifier = hashlib.sha256(value.encode()).hexdigest()
     destination = settings.cache_dir / "downloads" / f"{identifier}{suffix}"
-    if destination.is_file():
+    if _is_usable_cache_entry(destination):
         return destination
     return downloads.download(value, destination, allowed_content_types=content_types)
+
+
+def _is_usable_cache_entry(path: Path) -> bool:
+    """Reject a truncated or unreadable cache entry so the asset is fetched again.
+
+    Downloads land through an atomic replace, so a readable non-empty file is complete; anything
+    else is leftover state that must not be handed to the importer as a valid asset.
+    """
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 @tool(title="Accept schematic phase", destructive=True)
@@ -898,16 +910,27 @@ def rollback_change(
     ).model_dump(mode="json")
 
 
-def _bom_with_catalog(session_id: str, quantities: tuple[int, ...]) -> tuple[BomLine, ...]:
+def _bom_with_catalog(
+    session_id: str, quantities: tuple[int, ...]
+) -> tuple[tuple[BomLine, ...], tuple[str, ...]]:
+    """Enrich BOM lines with catalog evidence and name every lookup the catalog refused.
+
+    An unresolved identifier leaves its line unpriced, so the reason has to travel with the
+    result instead of being swallowed here.
+    """
     lines = generate_bom_lines(projects.summary(session_id))
     candidates: dict[str, ComponentCandidate] = {}
+    failures: list[str] = []
+    resolved: set[str] = set()
     for line in lines:
-        if line.lcsc:
-            try:
-                candidates[line.lcsc] = sourcing.details(line.lcsc)
-            except CopperbrainError:
-                continue
-    return enrich_bom(lines, candidates, quantities)
+        if not line.lcsc or line.lcsc in resolved:
+            continue
+        resolved.add(line.lcsc)
+        try:
+            candidates[line.lcsc] = sourcing.details(line.lcsc)
+        except CopperbrainError as exc:
+            failures.append(f"{line.lcsc}: {structured_message(exc)}")
+    return enrich_bom(lines, candidates, quantities), tuple(failures)
 
 
 @tool(title="Generate BOM", idempotent=True, open_world=True)
@@ -920,8 +943,10 @@ def generate_bom(
 
     Omit output_format to write JSON, CSV, and Markdown at once. `destination` is a bare filename
     below copperbrain-output/bom/, never an external path, and requires a matching output_format.
+    `catalog_failures` names every LCSC identifier the catalog refused, which is why its line
+    carries no price or stock.
     """
-    lines = _bom_with_catalog(session_id, (1, 10, 100))
+    lines, catalog_failures = _bom_with_catalog(session_id, (1, 10, 100))
     if destination and not output_format:
         raise CopperbrainError(
             ErrorCode.INVALID_INPUT,
@@ -945,6 +970,7 @@ def generate_bom(
     return {
         "lines": [line.model_dump(mode="json") for line in lines],
         "exported": [str(item) for item in exported],
+        "catalog_failures": list(catalog_failures),
     }
 
 
@@ -952,14 +978,21 @@ def generate_bom(
 def estimate_bom_cost(
     session_id: str,
     quantities: Annotated[list[Quantity], Field(min_length=1)],
-) -> list[dict[str, object]]:
+) -> dict[str, object]:
     """Estimate component-only BOM totals for requested board quantities.
 
-    Excludes PCB, assembly, stencil, shipping, taxes, and duties.
+    Excludes PCB, assembly, stencil, shipping, taxes, and duties. A line listed in an estimate's
+    `missing_prices` is explained by `catalog_failures` whenever its identifier could not be
+    resolved at all.
     """
     normalized = tuple(sorted(set(quantities)))
-    lines = _bom_with_catalog(session_id, normalized)
-    return [estimate_bom(lines, quantity).model_dump(mode="json") for quantity in normalized]
+    lines, catalog_failures = _bom_with_catalog(session_id, normalized)
+    return {
+        "estimates": [
+            estimate_bom(lines, quantity).model_dump(mode="json") for quantity in normalized
+        ],
+        "catalog_failures": list(catalog_failures),
+    }
 
 
 @tool(title="Suggest BOM substitutions", read_only=True, open_world=True)
@@ -967,25 +1000,42 @@ def suggest_bom_substitutions(
     session_id: str,
     requirements: RequirementSet,
     quantity: Quantity,
-) -> list[dict[str, object]]:
-    """Return catalog alternatives for each BOM line that has an LCSC identifier.
+    limit: Annotated[int, Field(ge=1, le=25)] = 10,
+) -> dict[str, object]:
+    """Return catalog alternatives for the first `limit` BOM lines that carry an LCSC identifier.
 
-    One catalog search runs per identified line, so this is slow on large BOMs.
+    One uncached catalog search runs per examined line, so the bound keeps the call from growing
+    with the BOM. `truncated` reports whether further sourced lines remain, and `catalog_failures`
+    names the lines the catalog refused rather than aborting the whole report.
     """
     normalized = RequirementSet.model_validate(requirements)
+    sourced = [
+        (line.lcsc, line.references)
+        for line in generate_bom_lines(projects.summary(session_id))
+        if line.lcsc
+    ]
     suggestions: list[dict[str, object]] = []
-    for line in generate_bom_lines(projects.summary(session_id)):
-        if not line.lcsc:
+    failures: list[str] = []
+    for lcsc, references in sourced[:limit]:
+        try:
+            alternatives = sourcing.alternatives(lcsc, normalized, quantity=quantity)
+        except CopperbrainError as exc:
+            failures.append(f"{lcsc}: {structured_message(exc)}")
             continue
-        alternatives = sourcing.alternatives(line.lcsc, normalized, quantity=quantity)
         suggestions.append(
             {
-                "references": line.references,
-                "source_lcsc": line.lcsc,
+                "references": references,
+                "source_lcsc": lcsc,
                 "alternatives": [item.model_dump(mode="json") for item in alternatives],
             }
         )
-    return suggestions
+    return {
+        "suggestions": suggestions,
+        "sourced_line_count": len(sourced),
+        "examined_line_count": min(limit, len(sourced)),
+        "truncated": len(sourced) > limit,
+        "catalog_failures": failures,
+    }
 
 
 def main() -> None:

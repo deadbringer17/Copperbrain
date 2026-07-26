@@ -158,9 +158,15 @@ resolved symbol/footprint/3D/datasheet assets locally from allowlisted HTTPS sou
 ## BOM via MCP
 
 `generate_bom` groups and enriches the schematic BOM and writes JSON/CSV/Markdown under
-`copperbrain-output/bom/`. `estimate_bom_cost` totals component-only cost at requested board
-quantities; `suggest_bom_substitutions` proposes requirement-motivated alternatives for BOM lines.
+`copperbrain-output/bom/`. `estimate_bom_cost` returns component-only `estimates` at the requested
+board quantities; `suggest_bom_substitutions` proposes requirement-motivated alternatives for the
+first `limit` sourced BOM lines and reports `sourced_line_count`, `examined_line_count`, and
+`truncated` so a large BOM cannot turn into an unbounded run of catalog searches.
 All cost figures explicitly exclude PCB, assembly, stencil, shipping, taxes, and duties.
+
+All three report `catalog_failures`: an LCSC identifier the catalog refused is named with its
+structured reason instead of silently producing an unpriced line, and one refused line no longer
+aborts a whole substitution report.
 
 ## PCB design rules via MCP
 

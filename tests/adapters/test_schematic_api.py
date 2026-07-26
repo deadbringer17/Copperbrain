@@ -122,7 +122,9 @@ def test_set_paper_size_rejects_non_allowlisted_size(tmp_path: Path) -> None:
         )
 
 
-def test_relayout_pin_labels_extend_away_from_opposite_passive_pins(tmp_path: Path) -> None:
+def test_relayout_pin_labels_extend_away_from_opposite_passive_pins(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
     schematic = tmp_path / "passive.kicad_sch"
     kicad_sch_api.create_schematic("passive").save(schematic)
     operations = [
@@ -163,7 +165,9 @@ def test_relayout_pin_labels_extend_away_from_opposite_passive_pins(tmp_path: Pa
     assert label_y["GND"] > component.position.y
 
 
-def test_relayout_pin_labels_follow_pin_orientation_on_tall_connectors(tmp_path: Path) -> None:
+def test_relayout_pin_labels_follow_pin_orientation_on_tall_connectors(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
     """Labels on side pins must extend sideways, not stack along the connector column."""
     schematic = tmp_path / "connector.kicad_sch"
     kicad_sch_api.create_schematic("connector").save(schematic)
