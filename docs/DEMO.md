@@ -27,12 +27,15 @@ and validation report, rerun `validate_project_creation`, then use `accept_schem
 `change_kind=project_creation`. The target directory may contain only Copperbrain's preview output;
 existing source files or unrelated user files cause a safe refusal.
 
-For the bounded motor benchmark, prepare `motor_driver_bench_operations`, then propose the rule
-set from `motor_driver_bench_manufacturing_profile` and
-`motor_driver_bench_rule_requirements`, and initialize the empty PCB with
-`motor_driver_bench_layout_plan`. Review both PDFs and the 20 A/2 oz assumptions before any apply.
-The reference intentionally leaves routing open if KiCadRoutingTools cannot satisfy the reviewed rules;
-never reduce the current constraint merely to obtain a complete candidate.
+For the bounded motor reference, generate the typed schematic, layout, manufacturing profile, and
+rule requirements with `motor_driver_bench_operations`,
+`motor_driver_bench_layout_plan`, `motor_driver_bench_manufacturing_profile`, and
+`motor_driver_bench_rule_requirements`. These are code-level reference helpers, not bundled KiCad
+projects or public MCP tools. Submit their reviewed placement and grounding intent through
+`prepare_pcb_acceptance`, inspect the aggregate PCB preview, and review the provisional 20 A /
+70 um external-copper assumptions before any apply. The reference intentionally leaves routing
+open if KiCadRoutingTools cannot satisfy the reviewed rules; never reduce an engineering
+constraint merely to obtain a complete candidate.
 
 To demonstrate the PCB-rule extension:
 

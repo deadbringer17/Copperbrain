@@ -1,13 +1,13 @@
 # MVP acceptance evidence
 
-This checklist maps the approved acceptance criteria to executable evidence. External plugin and
-KiCad checks skip only when that optional installation is absent; on the development workstation
-KiCad 10, JLCImport, and JLCPCB Tools are all detected and exercised.
+This checklist maps the approved acceptance criteria to executable evidence. Tests that require
+KiCad or optional local integrations skip when those capabilities are absent; the default suite
+remains deterministic and offline.
 
 | Criterion | Evidence |
 |---|---|
 | Local MCP client can discover the server | `tests/test_server.py` verifies all 40 core and approved-extension FastMCP tools; `copperbrain` starts stdio only |
-| KiCad 10.x and both JLC plugins are detected | `tests/adapters/test_kicad_detection.py`; real detection reports KiCad 10, JLCImport, and JLCPCB Tools |
+| KiCad 10.x and optional JLC plugins are detected | `tests/adapters/test_kicad_detection.py` covers dynamic KiCad and optional-plugin discovery |
 | Existing project analyzed read-only | `tests/integration/test_kicad_workflow.py` exports a real KiCad 10 netlist without touching the source |
 | History and backup copies excluded | `tests/services/test_projects.py` proves `.history`, `*-backups`, and generated output schematics are never selected as sources |
 | Structured ERC | Real KiCad 10 JSON ERC integration test and normalized unit tests |
@@ -26,7 +26,7 @@ KiCad 10, JLCImport, and JLCPCB Tools are all detected and exercised.
 | Criterion | Evidence |
 |---|---|
 | No handwritten KiCad S-expression | `ProjectScaffoldAdapter` uses `kicad-sch-api.create_schematic` and the bundled `pcbnew.BOARD`/`SaveBoard` API |
-| Preview before source creation | Service tests verify that only `copperbrain-output/previews/<id>/` exists before confirmation |
+| Preview before source creation | Service tests verify that only the bounded `copperbrain-output/previews/schematic/` slot exists before confirmation |
 | Explicit confirmation and target safety | Service tests reject missing confirmation and nonempty target directories |
 | Validation and rollback | KiCad integration parses a real four-layer scaffold; rollback requires unchanged post-apply hashes |
 
@@ -50,10 +50,10 @@ KiCad 10, JLCImport, and JLCPCB Tools are all detected and exercised.
 | Typed PCB summary and net inspection | `tests/adapters/test_pcb_design_adapter.py` verifies outline, footprint, net, pad, track, via, layer, and routed-length extraction |
 | Deterministic placement analysis/proposal | `tests/services/test_pcb_design.py` verifies stable connectivity-aware proposals and reduced ratsnest/envelope metrics; `tests/services/test_placement_optimizer.py` covers guarded bottom-side eligibility and THT preservation |
 | No arbitrary KiCad syntax enters MCP | Public placement tools accept only Pydantic request and operation models; the adapter tests apply an allowlisted placement |
-| Source remains unchanged before confirmation | Service tests compare live PCB bytes before and after prepare/preview/validation |
-| Project-local PDF preview | Service and transport tests verify output below `copperbrain-output/previews/<id>/` |
-| DRC-gated safe apply | Unit tests verify comparative DRC gates, confirmation, editor state, and stale hash refusal |
-| Byte-exact rollback | Service test applies a placement and restores the original `.kicad_pcb` bytes |
+| Source remains unchanged before confirmation | `tests/services/test_pcb_phase.py` composes placement only in the private aggregate PCB workspace |
+| Aggregate project-local preview | `tests/services/test_pcb_phase.py` and `tests/test_server.py` cover the single bounded `copperbrain-output/previews/pcb/` slot |
+| DRC-gated safe apply | Aggregate phase tests verify comparative DRC, confirmation, editor state, and stale-hash refusal |
+| Byte-exact rollback | Aggregate phase tests apply the accepted PCB and restore the original `.kicad_pcb` bytes |
 | Coordinated F.Cu/B.Cu changes | `tests/integration/test_placement_flip_integration.py` verifies KiCad API transformation of footprint, pads, courtyard, and mirrored text |
 | Real KiCad compatibility | Integration test moves one footprint in a temporary KiCad 10 demo, runs JSON DRC, and exports a real PDF |
 | Optional official IPC backend | `kicad-python` is locked; adapter status and path verification keep unavailable/running instances explicit |
@@ -66,7 +66,7 @@ KiCad 10, JLCImport, and JLCPCB Tools are all detected and exercised.
 | Complete deterministic plan | Model and adapter tests reject duplicate references, missing physical schematic footprints, and populated boards while excluding nonphysical power symbols |
 | Electrical and geometric gates | Service runs comparative ERC/DRC, parser validation, and requires placement score 100 before apply |
 | Managed pair-rule safety | Rule adapter tests scope clearance/creepage to different parent footprints, preserve user rules, and prove migration idempotence |
-| Safe preview/apply/rollback | Layout service uses private workspaces, project-local preview, source hashes, confirmation, editor-state checks, snapshots, atomic copies, and rollback |
+| Safe aggregate prepare/apply/rollback | `tests/services/test_pcb_phase.py` covers private composition, the single PCB preview, source hashes, confirmation, editor-state checks, snapshots, atomic apply, and rollback |
 | Routing remains excluded | Contracts and adapter generate only footprint placement, rectangular Edge.Cuts, and fixed M3 holes |
 
 ## Controlled PCB-routing extension evidence
@@ -108,17 +108,15 @@ KiCad 10, JLCImport, and JLCPCB Tools are all detected and exercised.
 | Accidental net merges block apply | `tests/services/test_changes.py` treats new `multiple_net_names` ERC warnings as blocking regressions |
 | Routing limits remain honest | The layout contract reports open connections; readiness remains false until routing, power copper, thermal, EMC, stackup, and DFM are assessed |
 
-## Compact BLDC benchmark evidence
+## Typed BLDC reference evidence
 
 | Criterion | Evidence |
 |---|---|
 | Typed reference generation | `tests/services/test_reference_design.py` verifies the DRV8311S topology, 6-PWM/SPI/CSA/Hall interfaces, protection, and provisional 9--12.6 V operating assumptions |
-| Envelope and placement | The typed plan contains all 26 physical circuit references plus four M3 holes inside an 85 x 50 mm four-layer outline; live placement analysis scores 100/100 |
-| Grounding and rules | The live project has one reviewed In1.Cu GND region, explicit thermal-pad via-in-pad fanout, 0.15 mm manufacturing minima, and separate power/PWM/CSA/control intents |
-| Reusable routing evidence | Schema-3 private records capture the successful Hall batch and bounded digital failures; `get_connectivity_metrics` exposes optimization signals without project paths or net names |
-| Honest stop condition | Readiness remains blocked with 45 open connections after repeated scoped-router stagnation/no-delta results; high-current phase/power paths were not sent blindly through generic routing |
-| Readable schematic presentation | `tests/services/test_schematic_readability.py` applies only typed move/label-stub operations to a private benchmark copy and requires every label to terminate on a wire, zero pin-attached labels, duplicate label positions, or estimated label overlaps, broader A3 use, and unchanged source bytes |
-| Readability-gated preview | `tests/services/test_changes.py` and the benchmark preview workflow require the structured readability report alongside parser and comparative ERC gates before a schematic layout change is validated |
+| Envelope and placement | The typed plan contains all 26 physical circuit references plus four M3 holes inside an 85 x 50 mm four-layer outline |
+| Grounding and rules | Reference tests verify four-layer intent, thermal-pad via-in-pad fanout, manufacturing minima, and separate power/PWM/CSA/control requirements |
+| No bundled generated project | Repository tests validate the typed reference generators; project-specific routing, DRC, thermal, EMC, and DFM evidence must be produced by the real-project workflow |
+| Readability gates remain general | `tests/services/test_schematic_readability.py` and `tests/services/test_changes.py` cover structured readability checks; benchmark-specific fixture cases skip when that external fixture is absent |
 
 ## Validation gate
 

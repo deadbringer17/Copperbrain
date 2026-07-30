@@ -252,21 +252,20 @@ footprint overrides. It synchronizes footprints, builds the unrouted PCB, and ru
 ERC/DRC and placement analysis inside the aggregate workspace without publishing an intermediate
 preview. There is no separate layout preview or acceptance.
 
-The bounded `test_bench_pico` reference helper demonstrates this flow for a provisional 12 V,
+The bounded motor-driver reference helpers demonstrate this flow for a provisional 12 V,
 20 A brushed-DC H-bridge using DRV8701, four external 60 V MOSFETs, ATtiny1616, half-duplex
 RS-485, and four protected 5–24 V digital sensor inputs. Its typed plan uses a compact 120 x 100 mm board,
 four M3 holes, a star-separated `PGND`/logic `GND`, and a 70 um external-copper assumption. It is
 a review benchmark, not a production-qualified design; high-current zones, thermal/EMC/DFM,
 motor stall behavior, and the final stackup still require engineering validation.
 
-The `benchmark_bldc_drv8311` reference project exercises the same guarded workflow on an
-85 x 50 mm four-layer BLDC driver. It uses a DRV8311S integrated three-phase stage for a
-provisional 9--12.6 V, 2 A continuous operating point, exposes 6-PWM, SPI, three current-sense
-outputs, fault, and Hall signals, and includes input protection, decoupling, a reviewed In1.Cu GND
-plane, thermal-pad via-in-pad fanout, and project-local rule classes. The generated BOM and design
-report live below `benchmark_bldc_drv8311/copperbrain-output/`. It remains a benchmark, not a
-production release: power/phase copper, thermal/SOA, EMC, DFM, and the remaining signal routing are
-explicitly blocked by readiness evidence rather than being silently inferred.
+The typed DRV8311S reference helpers describe an 85 x 50 mm four-layer BLDC driver at a
+provisional 9--12.6 V, 2 A continuous operating point, with 6-PWM, SPI, three current-sense
+outputs, fault, Hall signals, input protection, decoupling, grounding intent, thermal-pad fanout,
+and rule classes. The repository intentionally does not bundle generated benchmark projects.
+The helpers and their deterministic tests are review evidence, not a production release:
+power/phase copper, thermal/SOA, EMC, DFM, and final routing still require project-specific
+engineering validation.
 
 ## Controlled PCB routing via MCP
 
