@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import kicad_sch_api
 from kicad_sch_api.core.pin_utils import get_component_pin_info
 from kicad_sch_api.library import get_symbol_cache
 
+from copperbrain.adapters.schematic_preservation import restore_dropped_constructs
 from copperbrain.errors import CopperbrainError
 from copperbrain.models import ChangeOperation, ErrorCode, ValidationReport
+
+_SYM_LIB_URI = re.compile(r'\(uri\s+"([^"]+)"\)')
 
 
 def _number(parameters: dict[str, str | int | float | bool], name: str) -> float:
@@ -52,15 +56,43 @@ def _remove_private_library_properties(lib_id: str) -> None:
     symbol.property_positions.pop("private", None)
 
 
+def _register_project_libraries(schematic_path: Path) -> None:
+    """Register project symbol libraries so embedded definitions survive the round-trip.
+
+    kicad-sch-api drops ``lib_symbols`` entries whose library it cannot resolve, which
+    silently detaches every pin of the affected symbols. Both the Copperbrain-managed
+    directory and the project's own ``sym-lib-table`` are registered.
+    """
+    project_directory = schematic_path.parent
+    cache = get_symbol_cache()
+
+    managed = project_directory / "copperbrain-libs"
+    if managed.is_dir():
+        for library in sorted(managed.glob("*.kicad_sym")):
+            cache.add_library_path(library)
+
+    table = project_directory / "sym-lib-table"
+    if not table.is_file():
+        return
+    try:
+        entries = table.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    for uri in _SYM_LIB_URI.findall(entries):
+        resolved = Path(uri.replace("${KIPRJMOD}", str(project_directory)))
+        if not resolved.is_absolute():
+            resolved = project_directory / resolved
+        if resolved.is_file():
+            cache.add_library_path(resolved)
+
+
 class SchematicApiAdapter:
     """Apply only allowlisted semantic operations; never accepts raw S-expressions."""
 
     def apply(self, schematic_path: Path, operations: tuple[ChangeOperation, ...]) -> None:
-        project_libraries = schematic_path.parent / "copperbrain-libs"
-        if project_libraries.is_dir():
-            cache = get_symbol_cache()
-            for library in sorted(project_libraries.glob("*.kicad_sym")):
-                cache.add_library_path(library)
+        _register_project_libraries(schematic_path)
+        # Captured before the parser runs: it silently discards constructs it cannot model.
+        original_source = schematic_path.read_text(encoding="utf-8-sig")
         schematic = kicad_sch_api.load_schematic(str(schematic_path))
         for loaded_component in schematic.components.all():
             _remove_private_library_properties(loaded_component.lib_id)
@@ -325,6 +357,7 @@ class SchematicApiAdapter:
             else:  # pragma: no cover - Pydantic rejects this before the adapter
                 raise CopperbrainError(ErrorCode.INVALID_INPUT, "Unsupported schematic operation")
         schematic.save(schematic_path, preserve_format=True)
+        restore_dropped_constructs(schematic_path, original_source)
 
     def validate(self, schematic_path: Path) -> ValidationReport:
         """Parse the generated schematic and normalize library validation issues."""
