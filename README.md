@@ -93,6 +93,10 @@ Every tool publishes a complete JSON Schema for its arguments. Structured reques
 model — its fields, enumerations, bounds, and defaults — instead of a free-form object, so a client
 can construct them without guessing. Fixed vocabularies (`change_kind`, `phase`, `output_format`,
 layer and strategy choices) are enumerations, and quantities and limits carry their real bounds.
+Schematic operations publish one schema variant per `kind`; each variant lists the required and
+accepted fields inside `parameters`, including their scalar types. Boundary validation failures are
+returned as stable `invalid_input` errors with field locations and corrective hints; Copperbrain
+does not expose Pydantic versions or documentation URLs to MCP callers.
 
 Each tool also publishes a human-readable title and behavior hints: `readOnlyHint` for the analysis
 and proposal tools, `destructiveHint` for the three acceptances and `rollback_accepted_phase`,
@@ -121,7 +125,10 @@ They modify only the private aggregate workspace. `rollback_accepted_phase` is a
 command, not another acceptance gate.
 
 To start a new design safely, call `prepare_project_creation` with an existing parent directory
-and a typed name/layer count. Copperbrain creates the schematic through `kicad-sch-api`, creates
+and a typed name/layer count plus a caller-selected `request_id`. Copperbrain persists that
+idempotency key before long-running work: retrying it with the same inputs resolves to the same
+change set, while `get_project_creation_status` remains callable during the operation and reports
+`in_progress`, `completed`, or `failed` after an ambiguous client timeout. Copperbrain creates the schematic through `kicad-sch-api`, creates
 the empty board through KiCad's bundled Python API, validates both files, and publishes only a
 preview under `<new-project>/copperbrain-output/previews/schematic/`.
 `accept_schematic` applies the validated scaffold; recovery remains hash guarded.
@@ -142,9 +149,24 @@ observations; `trace_net` returns every pin KiCad assigns to one exact net name.
 ## Schematic changes via MCP
 
 `prepare_schematic_change` stages allowlisted operations in a private workspace and returns a
-semantic diff, risks, and a project-local PDF preview; `validate_change` revalidates it in place.
+compact summary, risks, counts, and a project-local PDF preview; `validate_change` revalidates it
+in place. Summary mode is the default for prepare, validate, and acceptance and never echoes the
+input operation batch. Pass `verbosity="full"` only for deliberately small changes, or use
+`get_schematic_change_details` to page through operations, semantic differences, validation
+messages, or ERC violations in bounded groups of at most 20; exceptionally long scalar fields are
+marked and truncated in the page response.
 Applying requires the first acceptance gate, `accept_schematic`, with `confirmed=true` and
 `editor_closed=true`.
+
+`rollback_accepted_phase` requires the exact `change_set_id` returned by the accepted phase. Its
+lock refusal identifies the detected project lock file and tells the caller which KiCad editor to
+close; `editor_closed=true` is an attestation, never a bypass. A successful rollback of an existing
+project returns a fresh `session_id` because the previous session's source hashes are obsolete.
+
+Readability reports distinguish `wired`, `mixed`, `label_based`, and `empty` schematics. In
+`label_based` mode, direct pin labels and the absence of wire endpoints are intentional and do not
+reduce the score or produce a false readability failure; collision and duplicate-position checks
+remain active. `empty` reports readability as not applicable.
 
 ## Component sourcing via MCP
 
@@ -154,6 +176,11 @@ normalized catalog details for one exact LCSC part; `compare_components` and `fi
 rank supplied or discovered candidates against the same requirements. `estimate_component_cost`
 estimates component-only cost at one requested quantity. `import_component_assets` installs the
 resolved symbol/footprint/3D/datasheet assets locally from allowlisted HTTPS sources.
+For parts without a library symbol, `generate_symbol_from_pinout` creates a deterministic,
+parser-validated `.kicad_sym` scaffold in Copperbrain's private data directory from typed pin
+numbers, names, electrical types, sides, and standard properties. It accepts no S-expression and
+does not mutate the project. Review the result and pass it with the matching footprint to
+`import_component_assets`, which still enforces exact pin-to-pad number correspondence.
 
 ## BOM via MCP
 

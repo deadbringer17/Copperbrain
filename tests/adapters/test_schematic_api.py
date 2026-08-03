@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import kicad_sch_api
 import pytest
+from pydantic import ValidationError
 from sexpdata import Symbol
 
 from copperbrain.adapters import schematic_api
@@ -104,21 +105,12 @@ def test_set_paper_size_accepts_allowlisted_size(tmp_path: Path) -> None:
     assert '(paper "A3")' in schematic.read_text(encoding="utf-8-sig")
 
 
-def test_set_paper_size_rejects_non_allowlisted_size(tmp_path: Path) -> None:
-    schematic = tmp_path / "paper.kicad_sch"
-    created = kicad_sch_api.create_schematic("paper")
-    created.save(schematic)
-
-    with pytest.raises(CopperbrainError, match="paper size"):
-        SchematicApiAdapter().apply(
-            schematic,
-            (
-                ChangeOperation(
-                    kind="set_paper_size",
-                    target="schematic",
-                    parameters={"paper": "custom"},
-                ),
-            ),
+def test_set_paper_size_rejects_non_allowlisted_size() -> None:
+    with pytest.raises(ValidationError, match="paper must be"):
+        ChangeOperation(
+            kind="set_paper_size",
+            target="schematic",
+            parameters={"paper": "custom"},
         )
 
 

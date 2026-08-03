@@ -72,3 +72,33 @@ def test_project_creation_refuses_nonempty_target(
 
     with pytest.raises(CopperbrainError, match="not empty"):
         service.prepare(tmp_path, ProjectCreationSpec(name="bench"))
+
+
+def test_project_creation_request_id_is_durable_and_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = Path("tests/fixtures/kicad10_minimal")
+    scaffold = FixtureScaffold(fixture)
+    service = ProjectCreationService(tmp_path / "data", scaffold)  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        service,
+        "_validate",
+        lambda workspace, spec: ValidationReport(valid=True, checks={"fixture": True}),
+    )
+    spec = ProjectCreationSpec(name="bench")
+
+    first = service.prepare(tmp_path, spec, request_id="session-request-001")
+    second = service.prepare(tmp_path, spec, request_id="session-request-001")
+    status = service.request_status("session-request-001")
+
+    assert second.id == first.id
+    assert second.request_id == "session-request-001"
+    assert status["status"] == "completed"
+    assert status["change_set_id"] == first.id
+
+    with pytest.raises(CopperbrainError, match="different inputs"):
+        service.prepare(
+            tmp_path,
+            ProjectCreationSpec(name="different"),
+            request_id="session-request-001",
+        )

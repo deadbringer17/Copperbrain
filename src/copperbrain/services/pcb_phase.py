@@ -26,6 +26,7 @@ from copperbrain.models import (
     ProjectSession,
     ValidationReport,
 )
+from copperbrain.services.editor_state import require_editor_closed
 from copperbrain.services.outputs import (
     PROJECT_COPY_IGNORE,
     publish_preview,
@@ -42,10 +43,6 @@ class _PreparedPcbPhase:
     change_set: PcbPhaseChangeSet
     workspace: Path
     snapshot: Path | None = None
-
-
-def _editor_lock_exists(root: Path) -> bool:
-    return any(root.glob("*.lck")) or any(root.glob(".*.lck"))
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
@@ -384,11 +381,12 @@ class PcbPhaseService:
             raise CopperbrainError(ErrorCode.VALIDATION_FAILED, "PCB phase is not validated")
         require_current_preview(change_set.preview_directory, change_set.id)
         session = self.projects.get_session(change_set.session_id)
-        if not editor_closed or _editor_lock_exists(session.root):
-            raise CopperbrainError(
-                ErrorCode.UNSAFE_EDITOR_STATE,
-                "KiCad editor state is not safely closed",
-            )
+        require_editor_closed(
+            session.root,
+            attested_closed=editor_closed,
+            editor_name="PCB Editor",
+            pcb_only=True,
+        )
         if self._current_hashes(session) != change_set.source_hashes:
             prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
             self._persist(prepared, session.root)
@@ -432,8 +430,12 @@ class PcbPhaseService:
         if prepared.change_set.status is not ChangeStatus.APPLIED or prepared.snapshot is None:
             raise CopperbrainError(ErrorCode.CONFLICT, "Only an applied PCB phase can roll back")
         session = self.projects.get_session(prepared.change_set.session_id)
-        if not editor_closed or _editor_lock_exists(session.root):
-            raise CopperbrainError(ErrorCode.UNSAFE_EDITOR_STATE, "KiCad is not safely closed")
+        require_editor_closed(
+            session.root,
+            attested_closed=editor_closed,
+            editor_name="PCB Editor",
+            pcb_only=True,
+        )
         for affected in prepared.change_set.affected_files:
             relative = affected.relative_to(session.root)
             _atomic_copy(prepared.snapshot / relative, affected)

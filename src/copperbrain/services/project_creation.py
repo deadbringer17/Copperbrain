@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -69,6 +71,55 @@ class ProjectCreationService:
 
     def _manifest_path(self, identifier: str) -> Path:
         return self._manifest_directory / f"{identifier}.json"
+
+    def _request_path(self, request_id: str) -> Path:
+        identifier = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+        return self.data_dir / "project-creation-requests" / f"{identifier}.json"
+
+    def _write_request_state(self, request_id: str, payload: dict[str, object]) -> None:
+        path = self._request_path(request_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        os.close(descriptor)
+        try:
+            Path(temporary).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _read_request_state(self, request_id: str) -> dict[str, object]:
+        try:
+            payload = json.loads(self._request_path(request_id).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CopperbrainError(
+                ErrorCode.VALIDATION_FAILED,
+                "Project creation request state is invalid",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise CopperbrainError(
+                ErrorCode.VALIDATION_FAILED,
+                "Project creation request state is invalid",
+            )
+        return payload
+
+    def request_status(self, request_id: str) -> dict[str, object]:
+        """Return bounded durable state for a caller-selected idempotency key."""
+        path = self._request_path(request_id)
+        if not path.is_file():
+            raise CopperbrainError(
+                ErrorCode.NOT_FOUND,
+                "Project creation request was not found",
+                actionable_hint="Use the same request_id passed to prepare_project_creation.",
+            )
+        payload = self._read_request_state(request_id)
+        return {
+            "request_id": request_id,
+            "status": payload.get("status", "unknown"),
+            "change_set_id": payload.get("change_set_id"),
+            "target_root": payload.get("target_root"),
+            "error": payload.get("error"),
+        }
 
     def _persist(self, prepared: _PreparedCreation) -> None:
         self._manifest_directory.mkdir(parents=True, exist_ok=True)
@@ -151,18 +202,76 @@ class ProjectCreationService:
             erc=erc,
         )
 
-    def prepare(self, parent: Path, spec: ProjectCreationSpec) -> ProjectCreationChangeSet:
+    def prepare(
+        self,
+        parent: Path,
+        spec: ProjectCreationSpec,
+        *,
+        request_id: str | None = None,
+    ) -> ProjectCreationChangeSet:
         parent = parent.expanduser().resolve()
         if not parent.is_dir():
             raise CopperbrainError(ErrorCode.NOT_FOUND, "Project parent directory was not found")
         target_root = require_source_project_root(parent / spec.name)
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {"parent": str(parent), "spec": spec.model_dump(mode="json")},
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        if request_id is not None:
+            request_path = self._request_path(request_id)
+            if request_path.is_file():
+                state = self._read_request_state(request_id)
+                if state.get("fingerprint") != fingerprint:
+                    raise CopperbrainError(
+                        ErrorCode.CONFLICT,
+                        "Project creation request_id was already used for different inputs",
+                    )
+                existing_id = state.get("change_set_id")
+                if isinstance(existing_id, str) and self._manifest_path(existing_id).is_file():
+                    return self._get(existing_id).change_set
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    f"Project creation request is {state.get('status', 'in_progress')}",
+                    actionable_hint=(
+                        "Call get_project_creation_status with this request_id before retrying."
+                    ),
+                )
         self._ensure_available_target(target_root)
         identifier = uuid.uuid4().hex
         workspace = self.data_dir / "workspaces" / identifier
         workspace.parent.mkdir(parents=True, exist_ok=True)
-        self.adapter.create(workspace, spec)
-        validation = self._validate(workspace, spec)
-        preview_directory = publish_preview(workspace, target_root, identifier, phase="schematic")
+        if request_id is not None:
+            self._write_request_state(
+                request_id,
+                {
+                    "status": "in_progress",
+                    "change_set_id": identifier,
+                    "target_root": str(target_root),
+                    "fingerprint": fingerprint,
+                    "error": None,
+                },
+            )
+        try:
+            self.adapter.create(workspace, spec)
+            validation = self._validate(workspace, spec)
+            preview_directory = publish_preview(
+                workspace, target_root, identifier, phase="schematic"
+            )
+        except Exception as exc:
+            if request_id is not None:
+                self._write_request_state(
+                    request_id,
+                    {
+                        "status": "failed",
+                        "change_set_id": identifier,
+                        "target_root": str(target_root),
+                        "fingerprint": fingerprint,
+                        "error": type(exc).__name__,
+                    },
+                )
+            raise
         affected = tuple(
             target_root / f"{spec.name}{suffix}"
             for suffix in (".kicad_pro", ".kicad_sch", ".kicad_pcb")
@@ -170,6 +279,7 @@ class ProjectCreationService:
         status = ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED
         change_set = ProjectCreationChangeSet(
             id=identifier,
+            request_id=request_id,
             spec=spec,
             target_root=target_root,
             affected_files=affected,
@@ -187,6 +297,17 @@ class ProjectCreationService:
         )
         self._changes[identifier] = _PreparedCreation(change_set, workspace)
         self._persist(self._changes[identifier])
+        if request_id is not None:
+            self._write_request_state(
+                request_id,
+                {
+                    "status": "completed",
+                    "change_set_id": identifier,
+                    "target_root": str(target_root),
+                    "fingerprint": fingerprint,
+                    "error": None,
+                },
+            )
         return change_set
 
     def _get(self, change_set_id: str) -> _PreparedCreation:

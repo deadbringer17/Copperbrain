@@ -6,9 +6,18 @@ import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetJsonSchemaHandler,
+    HttpUrl,
+    field_validator,
+    model_validator,
+)
+from pydantic.json_schema import JsonSchemaValue
 
 
 def utc_now() -> datetime:
@@ -174,6 +183,48 @@ class ComponentCandidate(FrozenModel):
 
 
 class ChangeOperation(FrozenModel):
+    """One allowlisted schematic operation with a kind-specific parameter contract."""
+
+    PARAMETER_CONTRACTS: ClassVar[dict[str, tuple[set[str], set[str]]]] = {
+        "add_component": ({"lib_id", "x", "y"}, {"lib_id", "x", "y", "value", "footprint"}),
+        "replace_component": ({"lib_id"}, {"lib_id", "value", "footprint"}),
+        "update_property": ({"name", "value"}, {"name", "value", "hidden"}),
+        "connect": (
+            set(),
+            {
+                "from_reference",
+                "from_pin",
+                "to_reference",
+                "to_pin",
+                "reference",
+                "pin",
+                "x",
+                "y",
+                "x1",
+                "y1",
+                "x2",
+                "y2",
+            },
+        ),
+        "label": ({"text"}, {"text", "reference", "pin", "x", "y"}),
+        "no_connect": ({"reference", "pin"}, {"reference", "pin"}),
+        "set_paper_size": ({"paper"}, {"paper"}),
+        "move_component": ({"x", "y"}, {"x", "y"}),
+        "relayout_pin_label": (
+            {"reference", "pin", "text", "stub_length_mm"},
+            {"reference", "pin", "text", "stub_length_mm"},
+        ),
+    }
+    NUMERIC_PARAMETERS: ClassVar[set[str]] = {
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "stub_length_mm",
+    }
+    BOOLEAN_PARAMETERS: ClassVar[set[str]] = {"hidden"}
     kind: Literal[
         "add_component",
         "replace_component",
@@ -186,7 +237,131 @@ class ChangeOperation(FrozenModel):
         "relayout_pin_label",
     ]
     target: str
-    parameters: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    parameters: dict[str, str | int | float | bool] = Field(
+        default_factory=dict,
+        description="Kind-specific parameters; inspect the operation oneOf variants for fields.",
+    )
+
+    @model_validator(mode="after")
+    def validate_parameter_contract(self) -> ChangeOperation:
+        required, accepted = self.PARAMETER_CONTRACTS[self.kind]
+        supplied = set(self.parameters)
+        missing = sorted(required - supplied)
+        extra = sorted(supplied - accepted)
+        if self.kind == "connect":
+            variants = (
+                {"from_reference", "from_pin", "to_reference", "to_pin"},
+                {"reference", "pin", "x", "y"},
+                {"x1", "y1", "x2", "y2"},
+            )
+            if not any(variant <= supplied for variant in variants):
+                raise ValueError(
+                    "connect parameters must match one of: from_reference/from_pin/"
+                    "to_reference/to_pin; reference/pin/x/y; x1/y1/x2/y2"
+                )
+        elif self.kind == "label":
+            if not ({"text", "reference", "pin"} <= supplied or {"text", "x", "y"} <= supplied):
+                raise ValueError(
+                    "label parameters must contain text plus reference/pin or text plus x/y"
+                )
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(f"missing {', '.join(missing)}")
+            if extra:
+                parts.append(f"unsupported {', '.join(extra)}")
+            raise ValueError(
+                f"{self.kind} parameters: {'; '.join(parts)}; accepted fields: "
+                f"{', '.join(sorted(accepted))}"
+            )
+        invalid_types = []
+        for name, value in self.parameters.items():
+            if name in self.NUMERIC_PARAMETERS and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                invalid_types.append(f"{name} must be numeric")
+            elif name in self.BOOLEAN_PARAMETERS and not isinstance(value, bool):
+                invalid_types.append(f"{name} must be boolean")
+            elif (
+                name not in self.NUMERIC_PARAMETERS
+                and name not in self.BOOLEAN_PARAMETERS
+                and not isinstance(value, str)
+            ):
+                invalid_types.append(f"{name} must be a string")
+        if invalid_types:
+            raise ValueError(f"{self.kind} parameters: {'; '.join(invalid_types)}")
+        if self.kind == "set_paper_size" and self.parameters["paper"] not in {
+            "A4",
+            "A3",
+            "A2",
+            "A1",
+            "A0",
+        }:
+            raise ValueError("set_paper_size paper must be A4, A3, A2, A1, or A0")
+        if self.kind == "relayout_pin_label" and float(self.parameters["stub_length_mm"]) <= 0:
+            raise ValueError("relayout_pin_label stub_length_mm must be greater than zero")
+        return self
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: Any, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        schema = handler(core_schema)
+        variants: list[dict[str, object]] = []
+        for kind, (required, accepted) in cls.PARAMETER_CONTRACTS.items():
+            parameter_properties: dict[str, object] = {
+                name: (
+                    {"type": "number"}
+                    if name in cls.NUMERIC_PARAMETERS
+                    else {"type": "boolean"}
+                    if name in cls.BOOLEAN_PARAMETERS
+                    else {"type": "string"}
+                )
+                for name in sorted(accepted)
+            }
+            parameter_schema: dict[str, object] = {
+                "type": "object",
+                "properties": parameter_properties,
+                "additionalProperties": False,
+            }
+            if required:
+                parameter_schema["required"] = sorted(required)
+            if kind == "connect":
+                parameter_schema["oneOf"] = [
+                    {"required": ["from_reference", "from_pin", "to_reference", "to_pin"]},
+                    {"required": ["reference", "pin", "x", "y"]},
+                    {"required": ["x1", "y1", "x2", "y2"]},
+                ]
+            elif kind == "label":
+                parameter_schema["oneOf"] = [
+                    {"required": ["text", "reference", "pin"]},
+                    {"required": ["text", "x", "y"]},
+                ]
+            elif kind == "set_paper_size":
+                parameter_properties["paper"] = {
+                    "type": "string",
+                    "enum": ["A4", "A3", "A2", "A1", "A0"],
+                }
+            elif kind == "relayout_pin_label":
+                parameter_properties["stub_length_mm"] = {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                }
+            variants.append(
+                {
+                    "title": kind,
+                    "type": "object",
+                    "properties": {
+                        "kind": {"const": kind, "type": "string"},
+                        "target": {"type": "string"},
+                        "parameters": parameter_schema,
+                    },
+                    "required": ["kind", "target", "parameters"],
+                    "additionalProperties": False,
+                }
+            )
+        schema["oneOf"] = variants
+        return schema
 
 
 class ValidationReport(FrozenModel):
@@ -203,6 +378,8 @@ class SchematicReadabilityReport(FrozenModel):
     component_count: Annotated[int, Field(ge=0)]
     label_count: Annotated[int, Field(ge=0)]
     wire_count: Annotated[int, Field(ge=0)]
+    mode: Literal["wired", "label_based", "mixed", "empty"] = "wired"
+    applicable: bool = True
     labels_directly_on_pins: Annotated[int, Field(ge=0)]
     labels_without_wire_connection: Annotated[int, Field(ge=0)] = 0
     duplicate_label_positions: Annotated[int, Field(ge=0)]
@@ -234,6 +411,7 @@ class ProjectCreationChangeSet(FrozenModel):
     """Review evidence for creating a new project root."""
 
     id: str
+    request_id: str | None = None
     spec: ProjectCreationSpec
     target_root: Path
     affected_files: tuple[Path, ...]
@@ -1526,6 +1704,58 @@ class ComponentAssetBundle(FrozenModel):
     footprint: Path
     model_3d: Path | None = None
     datasheet: Path | None = None
+
+
+class SymbolPinSpec(FrozenModel):
+    """One logical pin for a generated KiCad symbol scaffold."""
+
+    number: str = Field(min_length=1, max_length=16, pattern=r"^[A-Za-z0-9_.+-]+$")
+    name: str = Field(min_length=1, max_length=64)
+    electrical_type: Literal[
+        "input",
+        "output",
+        "bidirectional",
+        "tri_state",
+        "passive",
+        "free",
+        "unspecified",
+        "power_in",
+        "power_out",
+        "open_collector",
+        "open_emitter",
+        "no_connect",
+    ] = "passive"
+    side: Literal["left", "right"] = "left"
+
+
+class SymbolScaffoldRequest(FrozenModel):
+    """Bounded logical description for a private custom-symbol scaffold."""
+
+    symbol_name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.+-]{0,63}$")
+    nickname: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+    reference_prefix: str = Field(pattern=r"^[A-Z#]{1,8}$")
+    package: str | None = Field(default=None, max_length=128)
+    footprint: str | None = None
+    datasheet: str | None = None
+    description: str = Field(default="", max_length=512)
+    pins: Annotated[tuple[SymbolPinSpec, ...], Field(min_length=1, max_length=256)]
+
+    @field_validator("pins")
+    @classmethod
+    def unique_pin_numbers(cls, value: tuple[SymbolPinSpec, ...]) -> tuple[SymbolPinSpec, ...]:
+        numbers = [pin.number for pin in value]
+        if len(numbers) != len(set(numbers)):
+            raise ValueError("symbol pin numbers must be unique")
+        return value
+
+
+class SymbolScaffoldResult(FrozenModel):
+    id: str
+    symbol_file: Path
+    lib_id: str
+    pin_count: Annotated[int, Field(ge=1)]
+    idempotent: bool
+    validation: ValidationReport
 
 
 class AssetImportResult(FrozenModel):

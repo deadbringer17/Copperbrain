@@ -1,11 +1,56 @@
 """Readability regression tests on a private copy of the BLDC benchmark schematic."""
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from copperbrain.adapters.schematic_api import SchematicApiAdapter
 from copperbrain.adapters.schematic_readability import analyze_schematic_readability
 from copperbrain.models import ComponentCandidate
 from copperbrain.services.reference_design import bldc_schematic_readability_operations
+
+
+def test_label_only_schematic_uses_label_based_readability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schematic_file = tmp_path / "labels.kicad_sch"
+    schematic_file.write_text("fixture", encoding="utf-8")
+    pins = (SimpleNamespace(x=0.0, y=0.0), SimpleNamespace(x=20.0, y=20.0))
+    labels = tuple(
+        SimpleNamespace(
+            position=position,
+            text=f"NET{index}",
+            size=1.27,
+            rotation=0,
+        )
+        for index, position in enumerate(pins)
+    )
+    definition = SimpleNamespace(list_pins=lambda: ({"number": "1"}, {"number": "2"}))
+    component = SimpleNamespace(
+        reference="U1",
+        position=SimpleNamespace(x=10.0, y=10.0),
+        get_symbol_definition=lambda: definition,
+    )
+    schematic = SimpleNamespace(
+        components=SimpleNamespace(all=lambda: (component,)),
+        labels=labels,
+        wires=(),
+        get_component_pin_position=lambda reference, pin: pins[int(pin) - 1],
+    )
+    monkeypatch.setattr(
+        "copperbrain.adapters.schematic_readability.kicad_sch_api.load_schematic",
+        lambda path: schematic,
+    )
+
+    report = analyze_schematic_readability(schematic_file)
+
+    assert report.mode == "label_based"
+    assert report.applicable
+    assert report.valid
+    assert report.readability_score == 100
+    assert report.labels_directly_on_pins == 2
+    assert any("intentional" in message for message in report.messages)
 
 
 def _driver() -> ComponentCandidate:

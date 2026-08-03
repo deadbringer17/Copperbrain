@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from pathlib import Path
+from typing import Literal
 
 import kicad_sch_api
 
@@ -108,43 +109,69 @@ def analyze_schematic_readability(schematic_file: Path) -> SchematicReadabilityR
     width = max_x - min_x
     height = max_y - min_y
 
+    wire_count = len(schematic.wires)
+    if labels and wire_count == 0:
+        mode: Literal["wired", "label_based", "mixed", "empty"] = "label_based"
+    elif labels and wire_count:
+        mode = "mixed"
+    elif wire_count:
+        mode = "wired"
+    else:
+        mode = "empty"
+    applicable = mode != "empty"
+    label_based = mode == "label_based"
     score = max(
         0.0,
         min(
             100.0,
             100
-            - directly_on_pins * 0.6
-            - without_wire_connection * 0.8
+            - (0 if label_based else directly_on_pins * 0.6)
+            - (0 if label_based else without_wire_connection * 0.8)
             - duplicate_positions * 4
             - overlaps * 1.5
-            - (5 if width < 250 else 0)
-            - (5 if height < 140 else 0),
+            - (0 if label_based or mode == "empty" or width >= 250 else 5)
+            - (0 if label_based or mode == "empty" or height >= 140 else 5),
         ),
     )
     messages: list[str] = []
-    if directly_on_pins:
+    if label_based:
+        messages.append(
+            "Label-based connectivity mode: direct pin labels are intentional and wire-only "
+            "readability penalties are not applicable"
+        )
+    elif directly_on_pins:
         messages.append(f"{directly_on_pins} labels are attached directly to symbol pins")
-    if without_wire_connection:
+    if without_wire_connection and not label_based:
         messages.append(f"{without_wire_connection} labels have no wire endpoint connection")
     if duplicate_positions:
         messages.append(f"{duplicate_positions} labels share an identical position")
     if overlaps:
         messages.append(f"{overlaps} estimated label bounding boxes overlap")
-    if width < 250 or height < 140:
+    if (width < 250 or height < 140) and not label_based and mode != "empty":
         messages.append(f"Layout uses only {width:.1f} x {height:.1f} mm of the available A3 sheet")
-    valid = (
-        directly_on_pins == 0
-        and without_wire_connection == 0
-        and duplicate_positions == 0
-        and overlaps == 0
-        and width >= 250
-        and height >= 140
-    )
+    if mode == "empty":
+        messages.append(
+            "Readability is not applicable because the schematic has no labels or wires"
+        )
+        valid = True
+    elif label_based:
+        valid = duplicate_positions == 0 and overlaps == 0
+    else:
+        valid = (
+            directly_on_pins == 0
+            and without_wire_connection == 0
+            and duplicate_positions == 0
+            and overlaps == 0
+            and width >= 250
+            and height >= 140
+        )
     return SchematicReadabilityReport(
         schematic_file=schematic_file,
         component_count=len(components),
         label_count=len(labels),
-        wire_count=len(schematic.wires),
+        wire_count=wire_count,
+        mode=mode,
+        applicable=applicable,
         labels_directly_on_pins=directly_on_pins,
         labels_without_wire_connection=without_wire_connection,
         duplicate_label_positions=duplicate_positions,

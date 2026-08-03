@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from copperbrain.models import (
+    ChangeOperation,
     ComponentCandidate,
     ConnectivityMetricRecord,
     GroundDomainRequest,
@@ -21,6 +22,23 @@ from copperbrain.models import (
     RectangularBoardOutline,
     utc_now,
 )
+
+
+def test_change_operation_enforces_kind_specific_parameters() -> None:
+    operation = ChangeOperation(
+        kind="add_component",
+        target="U1",
+        parameters={"lib_id": "Device:R", "x": 10, "y": 20},
+    )
+    assert operation.parameters["lib_id"] == "Device:R"
+    with pytest.raises(ValidationError, match="accepted fields"):
+        ChangeOperation(
+            kind="add_component",
+            target="U1",
+            parameters={"lib_id": "Device:R", "x": 10, "y": 20, "payload": "bad"},
+        )
+    with pytest.raises(ValidationError, match="missing x, y"):
+        ChangeOperation(kind="add_component", target="U1", parameters={"lib_id": "Device:R"})
 
 
 def test_utc_now_is_timezone_aware() -> None:

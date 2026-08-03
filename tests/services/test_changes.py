@@ -9,6 +9,7 @@ from copperbrain.models import (
     ChangeStatus,
     ErcReport,
     ErcViolation,
+    ErrorCode,
     SchematicReadabilityReport,
     ValidationReport,
 )
@@ -73,6 +74,22 @@ def test_apply_requires_confirmation_and_closed_editor(tmp_path: Path) -> None:
         service.apply(change.id, confirmed=False, editor_closed=True)
     with pytest.raises(CopperbrainError, match="not safely closed"):
         service.apply(change.id, confirmed=True, editor_closed=False)
+
+
+def test_apply_reports_exact_editor_lock_and_resolution(tmp_path: Path) -> None:
+    service, schematic, session = setup(tmp_path)
+    change = service.prepare(session, (operation(),))
+    lock = schematic.parent / f".{schematic.name}.lck"
+    lock.write_text("lock", encoding="utf-8")
+
+    with pytest.raises(CopperbrainError) as captured:
+        service.apply(change.id, confirmed=True, editor_closed=True)
+
+    error = captured.value.error
+    assert error.code is ErrorCode.UNSAFE_EDITOR_STATE
+    assert error.actionable_hint is not None
+    assert "close Schematic Editor" in error.actionable_hint
+    assert error.details["lock_files"] == [str(lock.resolve())]
 
 
 def test_apply_and_rollback_are_byte_exact(tmp_path: Path) -> None:

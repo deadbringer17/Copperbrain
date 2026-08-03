@@ -14,8 +14,9 @@ import anyio
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.tools.base import Tool
 from mcp.types import ToolAnnotations
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 
 from copperbrain.adapters.downloads import DownloadAdapter
 from copperbrain.adapters.jlc_catalog import configured_catalog
@@ -41,6 +42,7 @@ from copperbrain.models import (
     RequirementSet,
     RoutingPlan,
     RoutingRequest,
+    SymbolScaffoldRequest,
 )
 from copperbrain.services.assets import AssetService
 from copperbrain.services.bom import enrich_bom, export_bom
@@ -64,13 +66,15 @@ from copperbrain.services.sourcing import (
 from copperbrain.services.sourcing import (
     estimate_component_cost as estimate_one_component,
 )
+from copperbrain.services.symbol_scaffold import SymbolScaffoldService
 
 INSTRUCTIONS = """\
 Copperbrain performs safe, evidence-backed KiCad 10 work on a local project.
 
-Workflow: open_project first; every later tool needs its session_id. Inspect and analyze before
-proposing anything. Mutations always follow prepare -> review the returned preview and risks ->
-validate -> accept.
+Workflow: open_project first for existing-project work and reuse its session_id. Project creation,
+creation-status lookup, integration detection, and private symbol scaffolding do not need a project
+session. Inspect and analyze before proposing anything. Mutations always follow prepare -> review
+the returned preview and risks -> validate -> accept.
 
 There are exactly three acceptance gates, and each one needs explicit user consent for
 `confirmed`: accept_schematic (scaffold or schematic), accept_design_rules (widths, clearances,
@@ -90,6 +94,7 @@ settings = Settings.from_environment()
 projects = ProjectService()
 project_creation = ProjectCreationService(settings.data_dir)
 assets = AssetService()
+symbol_scaffolds = SymbolScaffoldService(settings.data_dir)
 sourcing = SourcingService(
     configured_catalog(), CatalogCache(settings.cache_dir / "catalog.sqlite")
 )
@@ -135,6 +140,18 @@ Quantity = Annotated[int, Field(ge=1, description="Board or component quantity")
 BomFormat = Literal["json", "csv", "markdown"]
 SchematicChangeKind = Literal["project_creation", "schematic"]
 AcceptedPhase = Literal["project_creation", "schematic", "design_rules", "pcb"]
+ResponseVerbosity = Literal["summary", "full"]
+SchematicDetailSection = Literal[
+    "operations", "semantic_diff", "validation_messages", "erc_violations"
+]
+AcceptedChangeSetId = Annotated[
+    str,
+    Field(
+        description=(
+            "Exact change_set_id returned by the successful acceptance of the selected phase"
+        )
+    ),
+]
 
 
 def structured_message(error: CopperbrainError) -> str:
@@ -155,6 +172,94 @@ def _guarded(call: Callable[[], _Result]) -> _Result:
         raise ToolError(structured_message(exc)) from exc
 
 
+def _validation_message(error: ValidationError) -> str:
+    """Render stable caller-facing input diagnostics without Pydantic implementation details."""
+    issues: list[dict[str, object]] = []
+    for item in error.errors(include_url=False, include_context=False, include_input=False):
+        location = ".".join(str(part) for part in item.get("loc", ())) or "request"
+        message = str(item.get("msg", "Invalid value"))
+        issue: dict[str, object] = {"field": location, "message": message}
+        if item.get("type") == "extra_forbidden" and location.startswith("operations."):
+            issue["accepted_container"] = "operations[].parameters"
+        issues.append(issue)
+    return structured_message(
+        CopperbrainError(
+            ErrorCode.INVALID_INPUT,
+            "Tool arguments do not match the published schema",
+            actionable_hint=(
+                "Inspect the tool schema and, for schematic operations, place kind-specific "
+                "fields inside operations[].parameters."
+            ),
+            details={"issues": issues},
+        )
+    )
+
+
+class _CopperbrainTool(Tool):
+    """FastMCP tool that preserves application errors and normalizes boundary validation."""
+
+    async def run(
+        self,
+        arguments: dict[str, Any],
+        context: Any = None,
+        convert_result: bool = False,
+    ) -> Any:
+        try:
+            return await super().run(arguments, context, convert_result)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, ValidationError):
+                raise ToolError(_validation_message(cause)) from None
+            if isinstance(cause, ToolError):
+                raise cause from None
+            raise
+
+
+def _erc_summary(report: Any) -> dict[str, object]:
+    erc = getattr(report, "erc", None)
+    violations = tuple(getattr(erc, "violations", ())) if erc is not None else ()
+    severities = {"error": 0, "warning": 0, "info": 0, "unknown": 0}
+    for violation in violations:
+        severity = str(getattr(violation, "severity", "unknown"))
+        severities[severity if severity in severities else "unknown"] += 1
+    return {
+        "available": bool(getattr(erc, "available", False)),
+        **{f"{name}_count": count for name, count in severities.items()},
+    }
+
+
+def _schematic_change_response(change: Any, verbosity: ResponseVerbosity) -> dict[str, object]:
+    if verbosity == "full":
+        return dict(change.model_dump(mode="json"))
+    validation = change.validation_report
+    readability = getattr(change, "readability_report", None)
+    response: dict[str, object] = {
+        "change_set_id": change.id,
+        "session_id": change.session_id,
+        "status": change.status.value,
+        "valid": validation.valid,
+        "preview_directory": str(change.preview_directory),
+        "operation_count": len(change.operations),
+        "affected_file_count": len(change.affected_files),
+        "semantic_diff_count": len(change.semantic_diff),
+        "validation_message_count": len(validation.messages),
+        "erc_summary": _erc_summary(validation),
+        "risks": list(change.risks),
+        "details_tool": "get_schematic_change_details",
+    }
+    if readability is not None:
+        response["readability"] = {
+            "mode": readability.mode,
+            "applicable": readability.applicable,
+            "valid": readability.valid,
+            "score": readability.readability_score,
+            "component_count": readability.component_count,
+            "label_count": readability.label_count,
+            "wire_count": readability.wire_count,
+        }
+    return response
+
+
 def tool(
     *,
     title: str,
@@ -162,6 +267,7 @@ def tool(
     destructive: bool = False,
     idempotent: bool = False,
     open_world: bool = False,
+    serialized: bool = True,
 ) -> Callable[
     [Callable[_Parameters, _Result]], Callable[_Parameters, Coroutine[Any, Any, _Result]]
 ]:
@@ -173,7 +279,8 @@ def tool(
         @functools.wraps(handler)
         async def dispatch(*args: _Parameters.args, **kwargs: _Parameters.kwargs) -> _Result:
             call = functools.partial(_guarded, functools.partial(handler, *args, **kwargs))
-            return await anyio.to_thread.run_sync(call, limiter=_HANDLER_LIMITER)
+            limiter = _HANDLER_LIMITER if serialized else None
+            return await anyio.to_thread.run_sync(call, limiter=limiter)
 
         mcp.add_tool(
             dispatch,
@@ -185,6 +292,10 @@ def tool(
                 idempotentHint=idempotent,
                 openWorldHint=open_world,
             ),
+        )
+        registered = mcp._tool_manager._tools[handler.__name__]
+        mcp._tool_manager._tools[handler.__name__] = _CopperbrainTool(
+            **{name: getattr(registered, name) for name in type(registered).model_fields}
         )
         return dispatch
 
@@ -224,6 +335,7 @@ def accept_schematic(
     change_kind: SchematicChangeKind,
     confirmed: bool,
     editor_closed: bool = True,
+    verbosity: ResponseVerbosity = "summary",
 ) -> dict[str, object]:
     """First and only schematic-phase acceptance, including optional project creation.
 
@@ -234,11 +346,12 @@ def accept_schematic(
     if change_kind == "project_creation":
         return project_creation.apply(change_set_id, confirmed=confirmed).model_dump(mode="json")
     if change_kind == "schematic":
-        return changes.apply(
+        change = changes.apply(
             change_set_id,
             confirmed=confirmed,
             editor_closed=editor_closed,
-        ).model_dump(mode="json")
+        )
+        return _schematic_change_response(change, verbosity)
     raise CopperbrainError(
         ErrorCode.INVALID_INPUT,
         "Schematic acceptance kind must be project_creation or schematic",
@@ -310,38 +423,59 @@ def accept_pcb(
 @tool(title="Roll back an accepted phase", destructive=True)
 def rollback_accepted_phase(
     phase: AcceptedPhase,
-    change_set_id: str,
+    change_set_id: AcceptedChangeSetId,
     editor_closed: bool = True,
 ) -> dict[str, object]:
     """Explicit recovery command; invoking it is the rollback confirmation, not a fourth gate.
 
-    Restores the byte-exact snapshot captured when the named phase was accepted. Only invoke it
-    when the user asked to undo that phase.
+    change_set_id is required and must be the exact ID returned by the successful acceptance for
+    this same phase; it is not an arbitrary ID. Restores that byte-exact snapshot only when the
+    user asked to undo the phase. For an existing project, the response includes a refreshed
+    session_id because rollback invalidates the source hashes held by the previous session.
     """
     if phase == "project_creation":
-        return project_creation.rollback(change_set_id, confirmed=True).model_dump(mode="json")
+        creation_rollback = project_creation.rollback(change_set_id, confirmed=True)
+        return {
+            "change_set_id": creation_rollback.id,
+            "phase": phase,
+            "status": creation_rollback.status.value,
+            "session_id": None,
+            "next_step": "The created project was removed; prepare or open a project to continue.",
+        }
+    rolled_back: Any
     if phase == "schematic":
-        return changes.rollback(
+        rolled_back = changes.rollback(
             change_set_id,
             confirmed=True,
             editor_closed=editor_closed,
-        ).model_dump(mode="json")
-    if phase == "design_rules":
-        return pcb_rules.rollback(
+        )
+    elif phase == "design_rules":
+        rolled_back = pcb_rules.rollback(
             change_set_id,
             confirmed=True,
             editor_closed=editor_closed,
-        ).model_dump(mode="json")
-    if phase == "pcb":
-        return pcb_phase.rollback(
+        )
+    elif phase == "pcb":
+        rolled_back = pcb_phase.rollback(
             change_set_id,
             confirmed=True,
             editor_closed=editor_closed,
-        ).model_dump(mode="json")
-    raise CopperbrainError(
-        ErrorCode.INVALID_INPUT,
-        "Rollback phase must be project_creation, schematic, design_rules, or pcb",
-    )
+        )
+    else:
+        raise CopperbrainError(
+            ErrorCode.INVALID_INPUT,
+            "Rollback phase must be project_creation, schematic, design_rules, or pcb",
+        )
+    previous = projects.get_session(rolled_back.session_id)
+    refreshed = projects.open_project(previous.root)
+    return {
+        "change_set_id": rolled_back.id,
+        "phase": phase,
+        "status": rolled_back.status.value,
+        "session_id": refreshed.id,
+        "previous_session_id": previous.id,
+        "next_step": "Use session_id from this response for subsequent project operations.",
+    }
 
 
 @tool(title="Detect KiCad installation", read_only=True, idempotent=True)
@@ -353,15 +487,47 @@ def detect_kicad() -> dict[str, object]:
     return detect_kicad_service().model_dump(mode="json")
 
 
-@tool(title="Prepare project creation")
-def prepare_project_creation(parent: str, spec: ProjectCreationSpec) -> dict[str, object]:
+@tool(title="Prepare project creation", idempotent=True)
+def prepare_project_creation(
+    parent: str,
+    spec: ProjectCreationSpec,
+    request_id: Annotated[
+        str,
+        Field(
+            min_length=8,
+            max_length=128,
+            pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+            description="Caller-selected idempotency key reused after timeout",
+        ),
+    ],
+) -> dict[str, object]:
     """Create and validate a private empty-project preview without applying source files.
 
     `parent` must be an existing directory; the new project is only previewed until
-    accept_schematic is called with change_kind="project_creation".
+    accept_schematic is called with change_kind="project_creation". Supply a stable request_id
+    before long work: retrying the same inputs returns the same change set, and
+    get_project_creation_status resolves ambiguous client timeouts.
     """
     normalized = ProjectCreationSpec.model_validate(spec)
-    return project_creation.prepare(Path(parent), normalized).model_dump(mode="json")
+    return project_creation.prepare(Path(parent), normalized, request_id=request_id).model_dump(
+        mode="json"
+    )
+
+
+@tool(
+    title="Get project creation status",
+    read_only=True,
+    idempotent=True,
+    serialized=False,
+)
+def get_project_creation_status(
+    request_id: Annotated[
+        str,
+        Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$"),
+    ],
+) -> dict[str, object]:
+    """Resolve completed, in-progress, or failed creation after a timeout using its request_id."""
+    return project_creation.request_status(request_id)
 
 
 @tool(title="Validate project creation", read_only=True, idempotent=True)
@@ -868,10 +1034,23 @@ def import_component_assets(
     return assets.import_bundle(session.root, bundle).model_dump(mode="json")
 
 
+@tool(title="Generate custom symbol from pinout", idempotent=True)
+def generate_symbol_from_pinout(request: SymbolScaffoldRequest) -> dict[str, object]:
+    """Generate a deterministic KiCad symbol scaffold from typed pins in private storage.
+
+    The result is not installed into a project and accepts no KiCad S-expression. Review the
+    returned symbol_file, pair it with a footprint, then pass both to import_component_assets,
+    which validates exact pin-to-pad number correspondence before project installation.
+    """
+    normalized = SymbolScaffoldRequest.model_validate(request)
+    return symbol_scaffolds.generate(normalized).model_dump(mode="json")
+
+
 @tool(title="Prepare schematic change")
 def prepare_schematic_change(
     session_id: str,
     operations: Annotated[list[ChangeOperation], Field(min_length=1)],
+    verbosity: ResponseVerbosity = "summary",
 ) -> dict[str, object]:
     """Prepare semantic operations in a temporary workspace and return preview/risks.
 
@@ -879,13 +1058,75 @@ def prepare_schematic_change(
     untouched until accept_schematic.
     """
     normalized = tuple(TypeAdapter(list[ChangeOperation]).validate_python(operations))
-    return changes.prepare(session_id, normalized).model_dump(mode="json")
+    return _schematic_change_response(changes.prepare(session_id, normalized), verbosity)
 
 
 @tool(title="Validate schematic change", read_only=True, idempotent=True)
-def validate_change(change_set_id: str) -> dict[str, object]:
+def validate_change(
+    change_set_id: str, verbosity: ResponseVerbosity = "summary"
+) -> dict[str, object]:
     """Revalidate a prepared change in its temporary workspace."""
-    return changes.validate(change_set_id).model_dump(mode="json")
+    report = changes.validate(change_set_id)
+    if verbosity == "full":
+        return report.model_dump(mode="json")
+    return _schematic_change_response(changes.get_change_set(change_set_id), verbosity)
+
+
+@tool(title="Get schematic change details", read_only=True, idempotent=True)
+def get_schematic_change_details(
+    change_set_id: str,
+    section: SchematicDetailSection,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=20)] = 20,
+) -> dict[str, object]:
+    """Return one bounded page from a prepared schematic change.
+
+    Use the change-set ID returned by prepare_schematic_change or accept_schematic. Sections are
+    independently paginated so a large batch never requires one oversized MCP response.
+    """
+    change = changes.get_change_set(change_set_id)
+    if section == "operations":
+        values: tuple[object, ...] = tuple(change.operations)
+    elif section == "semantic_diff":
+        values = tuple(change.semantic_diff)
+    elif section == "validation_messages":
+        values = tuple(change.validation_report.messages)
+    else:
+        values = tuple(
+            change.validation_report.erc.violations
+            if change.validation_report.erc is not None
+            else ()
+        )
+    selected = values[offset : offset + limit]
+    content_truncated = False
+
+    def bounded(value: object) -> object:
+        nonlocal content_truncated
+        if isinstance(value, str) and len(value) > 512:
+            content_truncated = True
+            return value[:512] + "…"
+        if isinstance(value, dict):
+            return {str(key): bounded(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            if len(value) > 20:
+                content_truncated = True
+            return [bounded(item) for item in value[:20]]
+        return value
+
+    items = [
+        bounded(item.model_dump(mode="json") if hasattr(item, "model_dump") else item)
+        for item in selected
+    ]
+    return {
+        "change_set_id": change.id,
+        "section": section,
+        "offset": offset,
+        "limit": limit,
+        "total": len(values),
+        "items": items,
+        "content_truncated": content_truncated,
+        "next_offset": offset + len(selected) if offset + len(selected) < len(values) else None,
+    }
 
 
 def apply_change(

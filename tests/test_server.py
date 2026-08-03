@@ -44,7 +44,9 @@ READ_ONLY_TOOLS = {
     "get_footprint_placement",
     "get_pcb_summary",
     "get_project_summary",
+    "get_project_creation_status",
     "get_routing_backend_status",
+    "get_schematic_change_details",
     "inspect_pcb_net",
     "open_project",
     "propose_component_placement",
@@ -126,11 +128,14 @@ def test_server_exposes_complete_mvp_contract() -> None:
         "find_alternatives",
         "estimate_component_cost",
         "import_component_assets",
+        "generate_symbol_from_pinout",
         "prepare_schematic_change",
         "validate_change",
+        "get_schematic_change_details",
         "generate_bom",
         "estimate_bom_cost",
         "suggest_bom_substitutions",
+        "get_project_creation_status",
     }
 
 
@@ -217,6 +222,34 @@ def test_typed_request_parameters_publish_their_field_schema() -> None:
     assert definition["preferred_layer"]["enum"] == ["F.Cu", "B.Cu"]
     assert definition["candidate_count"]["maximum"] == 3
 
+    schematic = mcp._tool_manager._tools["prepare_schematic_change"].parameters
+    operations = schematic["$defs"]["ChangeOperation"]["oneOf"]
+    add_component = next(item for item in operations if item["title"] == "add_component")
+    parameters = add_component["properties"]["parameters"]
+    assert parameters["required"] == ["lib_id", "x", "y"]
+    assert parameters["properties"]["lib_id"]["type"] == "string"
+    assert parameters["properties"]["x"]["type"] == "number"
+
+
+def test_boundary_validation_is_actionable_and_hides_pydantic_details() -> None:
+    tool = mcp._tool_manager._tools["prepare_schematic_change"]
+    with pytest.raises(ToolError) as captured:
+        asyncio.run(
+            tool.run(
+                {
+                    "session_id": "s",
+                    "operations": [
+                        {"kind": "add_component", "target": "U1", "payload": {"lib_id": "x"}}
+                    ],
+                }
+            )
+        )
+    message = str(captured.value)
+    assert "invalid_input:" in message
+    assert "operations[].parameters" in message
+    assert "pydantic.dev" not in message
+    assert "2.13" not in message
+
 
 def test_enumerated_string_parameters_replace_undocumented_magic_values() -> None:
     tools = mcp._tool_manager._tools
@@ -230,6 +263,13 @@ def test_enumerated_string_parameters_replace_undocumented_magic_values() -> Non
         "design_rules",
         "pcb",
     ]
+    assert (
+        "successful acceptance"
+        in tools["rollback_accepted_phase"].parameters["properties"]["change_set_id"]["description"]
+    )
+    creation_schema = tools["prepare_project_creation"].parameters
+    assert "request_id" in creation_schema["required"]
+    assert creation_schema["properties"]["request_id"]["minLength"] == 8
 
 
 def test_blocking_handlers_leave_the_event_loop_thread_free(
@@ -250,6 +290,41 @@ def test_blocking_handlers_leave_the_event_loop_thread_free(
 
     asyncio.run(drive())
     assert observed["worker"] != observed["loop"]
+
+
+def test_project_creation_status_bypasses_mutation_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_prepare(*args: object, **kwargs: object) -> Dump:
+        started.set()
+        assert release.wait(timeout=5)
+        return Dump()
+
+    monkeypatch.setattr(server.project_creation, "prepare", slow_prepare)
+    monkeypatch.setattr(
+        server.project_creation,
+        "request_status",
+        lambda request_id: {"request_id": request_id, "status": "in_progress"},
+    )
+
+    async def exercise() -> dict[str, object]:
+        prepare = asyncio.create_task(
+            server.prepare_project_creation(".", {"name": "bench"}, "creation-request-001")
+        )
+        await asyncio.to_thread(started.wait, 2)
+        try:
+            status = await asyncio.wait_for(
+                server.get_project_creation_status("creation-request-001"), timeout=2
+            )
+        finally:
+            release.set()
+        await prepare
+        return status
+
+    assert asyncio.run(exercise())["status"] == "in_progress"
 
 
 def test_structured_errors_reach_the_client_with_code_hint_and_details(
@@ -279,16 +354,27 @@ def test_aggregate_acceptance_transport_wrappers(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(server.pcb_phase, "prepare", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_phase, "validate", lambda *args, **kwargs: Dump())
     monkeypatch.setattr(server.pcb_phase, "apply", lambda *args, **kwargs: Dump())
-    monkeypatch.setattr(server.pcb_phase, "rollback", lambda *args, **kwargs: Dump())
+    rolled_back = SimpleNamespace(
+        id="c", session_id="old", status=SimpleNamespace(value="rolled_back")
+    )
+    monkeypatch.setattr(server.pcb_phase, "rollback", lambda *args, **kwargs: rolled_back)
+    monkeypatch.setattr(
+        server.projects,
+        "get_session",
+        lambda session_id: SimpleNamespace(id=session_id, root=Path("p")),
+    )
+    monkeypatch.setattr(server.projects, "open_project", lambda root: SimpleNamespace(id="fresh"))
 
     assert call(server.accept_schematic("c", "project_creation", True))["ok"]
-    assert call(server.accept_schematic("c", "schematic", True))["ok"]
+    assert call(server.accept_schematic("c", "schematic", True, verbosity="full"))["ok"]
     assert call(server.accept_design_rules("c", True, True))["ok"]
     request = {"routing_batches": [{"nets": ["/SIG"]}]}
     assert call(server.prepare_pcb_acceptance("s", request))["ok"]
     assert call(server.validate_pcb_acceptance("c"))["ok"]
     assert call(server.accept_pcb("c", True, True))["ok"]
-    assert call(server.rollback_accepted_phase("pcb", "c"))["ok"]
+    rollback = call(server.rollback_accepted_phase("pcb", "c"))
+    assert rollback["status"] == "rolled_back"
+    assert rollback["session_id"] == "fresh"
 
 
 def test_resolve_asset_preserves_local_path_and_rejects_url_extension() -> None:
@@ -535,10 +621,61 @@ def test_asset_and_change_transport_wrappers(
         "target": "VCC",
         "parameters": {"text": "VCC", "x": 1, "y": 2},
     }
-    assert call(server.prepare_schematic_change("s", [operation]))["ok"]
-    assert call(server.validate_change("c"))["ok"]
+    assert call(server.prepare_schematic_change("s", [operation], "full"))["ok"]
+    assert call(server.validate_change("c", "full"))["ok"]
     assert server.apply_change("c", True, True)["ok"]
     assert server.rollback_change("c", True, True)["ok"]
+
+
+def test_schematic_summary_does_not_echo_large_operation_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = ValidationReport(valid=True)
+    change = SimpleNamespace(
+        id="change-1",
+        session_id="session-1",
+        status=SimpleNamespace(value="validated"),
+        validation_report=report,
+        readability_report=None,
+        preview_directory=Path("preview"),
+        operations=tuple(range(500)),
+        affected_files=(Path("board.kicad_sch"),),
+        semantic_diff=tuple(f"change {index}" for index in range(500)),
+        risks=("review ERC",),
+    )
+    monkeypatch.setattr(server.changes, "prepare", lambda session_id, operations: change)
+    operation = {
+        "kind": "label",
+        "target": "VCC",
+        "parameters": {"text": "VCC", "x": 1, "y": 2},
+    }
+
+    result = call(server.prepare_schematic_change("s", [operation]))
+
+    assert result["change_set_id"] == "change-1"
+    assert result["operation_count"] == 500
+    assert "operations" not in result
+    assert "semantic_diff" not in result
+
+
+def test_schematic_details_are_bounded_and_paginated(monkeypatch: pytest.MonkeyPatch) -> None:
+    operations = tuple(
+        SimpleNamespace(model_dump=lambda mode, index=index: {"index": index})
+        for index in range(125)
+    )
+    change = SimpleNamespace(
+        id="change-1",
+        operations=operations,
+        semantic_diff=(),
+        validation_report=ValidationReport(valid=True),
+    )
+    monkeypatch.setattr(server.changes, "get_change_set", lambda change_set_id: change)
+
+    result = call(server.get_schematic_change_details("change-1", "operations", 120, 20))
+
+    assert result["total"] == 125
+    assert len(result["items"]) == 5
+    assert result["next_offset"] is None
 
 
 def test_bom_transport_wrappers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

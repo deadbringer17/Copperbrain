@@ -42,6 +42,7 @@ from copperbrain.models import (
     ProjectSession,
     ValidationReport,
 )
+from copperbrain.services.editor_state import require_editor_closed
 from copperbrain.services.outputs import (
     PROJECT_COPY_IGNORE,
     publish_preview,
@@ -61,10 +62,6 @@ class _PreparedPcbRules:
     workspace: Path
     originally_existing: frozenset[str]
     snapshot: Path | None = None
-
-
-def _editor_lock_exists(root: Path) -> bool:
-    return any(root.glob("*.lck")) or any(root.glob(".*.lck"))
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
@@ -732,12 +729,11 @@ class PcbRuleService:
             raise CopperbrainError(ErrorCode.VALIDATION_FAILED, "PCB rule change is not validated")
         require_current_preview(change_set.preview_directory, change_set.id)
         session = self.projects.get_session(change_set.session_id)
-        if not editor_closed or _editor_lock_exists(session.root):
-            raise CopperbrainError(
-                ErrorCode.UNSAFE_EDITOR_STATE,
-                "KiCad editor state is not safely closed",
-                actionable_hint="Save and close KiCad, then retry.",
-            )
+        require_editor_closed(
+            session.root,
+            attested_closed=editor_closed,
+            editor_name="KiCad",
+        )
         current = {
             relative: hash_file(session.root / relative)
             for relative in change_set.source_hashes
@@ -803,8 +799,11 @@ class PcbRuleService:
                 ErrorCode.CONFLICT, "Only an applied PCB rule change can be rolled back"
             )
         session = self.projects.get_session(prepared.change_set.session_id)
-        if not editor_closed or _editor_lock_exists(session.root):
-            raise CopperbrainError(ErrorCode.UNSAFE_EDITOR_STATE, "KiCad is not safely closed")
+        require_editor_closed(
+            session.root,
+            attested_closed=editor_closed,
+            editor_name="KiCad",
+        )
         for affected in prepared.change_set.affected_files:
             relative = affected.relative_to(session.root)
             backup = prepared.snapshot / relative
