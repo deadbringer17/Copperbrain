@@ -91,7 +91,7 @@ engineering gates that remain unassessed.
 
 mcp = FastMCP("Copperbrain", instructions=INSTRUCTIONS)
 settings = Settings.from_environment()
-projects = ProjectService()
+projects = ProjectService(session_dir=settings.data_dir / "sessions")
 project_creation = ProjectCreationService(settings.data_dir)
 assets = AssetService()
 symbol_scaffolds = SymbolScaffoldService(settings.data_dir)

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -63,10 +66,31 @@ def _project_version(project_file: Path) -> str | None:
 
 
 class ProjectService:
-    """Own in-memory project sessions; never modifies project files."""
+    """Own project sessions; never modifies project files."""
 
-    def __init__(self) -> None:
+    def __init__(self, session_dir: Path | None = None) -> None:
         self._sessions: dict[str, ProjectSession] = {}
+        self._session_dir = session_dir
+
+    def _session_path(self, session_id: str) -> Path | None:
+        if self._session_dir is None or re.fullmatch(r"[0-9a-f]{32}", session_id) is None:
+            return None
+        return self._session_dir / f"{session_id}.json"
+
+    def _store(self, session: ProjectSession) -> None:
+        path = self._session_path(session.id)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(session.model_dump_json(indent=2))
+                stream.write("\n")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def open_project(self, path: Path) -> ProjectSession:
         """Validate a KiCad project, discover its files, and freeze source hashes."""
@@ -110,14 +134,32 @@ class ProjectService:
             kicad_version=_project_version(project_file),
         )
         self._sessions[session.id] = session
+        self._store(session)
         return session
 
     def get_session(self, session_id: str) -> ProjectSession:
-        """Resolve a known session or return a stable not-found failure."""
-        try:
-            return self._sessions[session_id]
-        except KeyError as exc:
-            raise CopperbrainError(ErrorCode.NOT_FOUND, "Project session was not found") from exc
+        """Resolve a known session, reloading a persisted one after an MCP restart."""
+        cached = self._sessions.get(session_id)
+        if cached is not None:
+            return cached
+        path = self._session_path(session_id)
+        if path is not None:
+            try:
+                session = ProjectSession.model_validate_json(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                session = None
+            if session is not None:
+                self._sessions[session.id] = session
+                return session
+        raise CopperbrainError(
+            ErrorCode.NOT_FOUND,
+            "Project session was not found",
+            actionable_hint=(
+                "Session identifiers do not survive an MCP restart. Call open_project on the "
+                "project directory again and use the session_id it returns."
+            ),
+            details={"session_id": session_id},
+        )
 
     def summary(self, session_id: str) -> ProjectSummary:
         """Export a normalized summary through KiCad's read-only netlist command."""

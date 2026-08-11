@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 
 from copperbrain.errors import CopperbrainError
-from copperbrain.models import Component, KicadDetection, Net
+from copperbrain.models import Component, ErrorCode, KicadDetection, Net
 from copperbrain.services import projects
+from copperbrain.services.projects import ProjectService
 
 
 def make_project(tmp_path: Path) -> Path:
@@ -13,6 +14,14 @@ def make_project(tmp_path: Path) -> Path:
     project.write_text(json.dumps({"meta": {"version": 1}}), encoding="utf-8")
     (tmp_path / "demo.kicad_sch").write_text("fixture", encoding="utf-8")
     return project
+
+
+def _minimal_project(tmp_path: Path) -> Path:
+    root = tmp_path / "demo"
+    root.mkdir()
+    (root / "demo.kicad_pro").write_text('{"meta": {"version": 3}}\n', encoding="utf-8")
+    (root / "demo.kicad_sch").write_text("(kicad_sch (version 20250114))\n", encoding="utf-8")
+    return root
 
 
 def test_hash_file_and_aggregate_are_deterministic(tmp_path: Path) -> None:
@@ -112,3 +121,26 @@ def test_trace_net_rejects_unknown_net(monkeypatch: pytest.MonkeyPatch, tmp_path
     )
     with pytest.raises(CopperbrainError, match="Net was not found"):
         service.trace_net(session.id, "missing")
+
+
+def test_session_survives_a_new_service_instance(tmp_path: Path) -> None:
+    root = _minimal_project(tmp_path)
+    sessions = tmp_path / "sessions"
+    opened = ProjectService(session_dir=sessions).open_project(root)
+
+    restarted = ProjectService(session_dir=sessions)
+    recovered = restarted.get_session(opened.id)
+
+    assert recovered.id == opened.id
+    assert recovered.root == opened.root
+    assert recovered.hashes == opened.hashes
+
+
+def test_unknown_session_names_the_recovery_tool(tmp_path: Path) -> None:
+    service = ProjectService(session_dir=tmp_path / "sessions")
+
+    with pytest.raises(CopperbrainError) as failure:
+        service.get_session("0" * 32)
+
+    assert failure.value.error.code is ErrorCode.NOT_FOUND
+    assert "open_project" in (failure.value.error.actionable_hint or "")
