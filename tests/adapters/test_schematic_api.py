@@ -203,3 +203,22 @@ def test_relayout_pin_labels_follow_pin_orientation_on_tall_connectors(
         label = labels[f"NET_{pin}"]
         assert label.position.y == pytest.approx(pin_position.y)
         assert abs(label.position.x - pin_position.x) == pytest.approx(10.16)
+
+
+def test_failed_operation_reports_its_batch_position(tmp_path: Path) -> None:
+    schematic = tmp_path / "demo.kicad_sch"
+    kicad_sch_api.create_schematic("demo").save(schematic)
+    operations = (
+        ChangeOperation(kind="set_paper_size", target="sheet", parameters={"paper": "A3"}),
+        ChangeOperation(
+            kind="update_property",
+            target="R404",
+            parameters={"name": "Value", "value": "10k"},
+        ),
+    )
+
+    with pytest.raises(CopperbrainError) as failure:
+        SchematicApiAdapter().apply(schematic, operations)
+
+    assert failure.value.error.details["operation_index"] == 1
+    assert failure.value.error.details["operation_kind"] == "update_property"
