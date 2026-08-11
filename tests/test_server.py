@@ -8,17 +8,20 @@ from typing import Any, TypeVar
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import TypeAdapter, ValidationError
 
 from copperbrain import server
 from copperbrain.errors import CopperbrainError
 from copperbrain.models import (
     BomLine,
+    ChangeOperation,
     ComponentCandidate,
     DrcReport,
     ErrorCode,
     ManufacturingProfile,
     NetClassAssignment,
     NetClassRule,
+    PcbPhaseRequest,
     PcbRuleSet,
     PriceBreak,
     RequirementSet,
@@ -249,6 +252,27 @@ def test_boundary_validation_is_actionable_and_hides_pydantic_details() -> None:
     assert "operations[].parameters" in message
     assert "pydantic.dev" not in message
     assert "2.13" not in message
+
+
+def test_non_schematic_validation_error_omits_the_operations_hint() -> None:
+    with pytest.raises(ValidationError) as raised:
+        PcbPhaseRequest.model_validate({"routing_batches": []})
+
+    message = server._validation_message(raised.value)
+
+    assert "routing_batches" in message
+    assert "operations[].parameters" not in message
+
+
+def test_schematic_validation_error_keeps_the_operations_hint() -> None:
+    with pytest.raises(ValidationError) as raised:
+        TypeAdapter(list[ChangeOperation]).validate_python(
+            [{"kind": "add_component", "target": "R1", "lib_id": "Device:R", "x": 1, "y": 2}]
+        )
+
+    message = server._validation_message(raised.value)
+
+    assert "operations[].parameters" in message
 
 
 def test_enumerated_string_parameters_replace_undocumented_magic_values() -> None:

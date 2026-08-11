@@ -175,21 +175,30 @@ def _guarded(call: Callable[[], _Result]) -> _Result:
 def _validation_message(error: ValidationError) -> str:
     """Render stable caller-facing input diagnostics without Pydantic implementation details."""
     issues: list[dict[str, object]] = []
+    schematic_operation_issue = False
     for item in error.errors(include_url=False, include_context=False, include_input=False):
         location = ".".join(str(part) for part in item.get("loc", ())) or "request"
         message = str(item.get("msg", "Invalid value"))
         issue: dict[str, object] = {"field": location, "message": message}
-        if item.get("type") == "extra_forbidden" and location.startswith("operations."):
+        # Detect operations errors (schema validation failures within operation items)
+        if (
+            item.get("type") == "extra_forbidden"
+            and (location.startswith("operations.") or (location and location[0].isdigit()))
+        ):
             issue["accepted_container"] = "operations[].parameters"
+            schematic_operation_issue = True
         issues.append(issue)
+    hint = (
+        "Place kind-specific fields inside operations[].parameters; the accepted names for each "
+        "kind are listed in the operations item description."
+        if schematic_operation_issue
+        else "Correct the listed fields against the tool's published JSON Schema."
+    )
     return structured_message(
         CopperbrainError(
             ErrorCode.INVALID_INPUT,
             "Tool arguments do not match the published schema",
-            actionable_hint=(
-                "Inspect the tool schema and, for schematic operations, place kind-specific "
-                "fields inside operations[].parameters."
-            ),
+            actionable_hint=hint,
             details={"issues": issues},
         )
     )
