@@ -180,11 +180,7 @@ def _validation_message(error: ValidationError) -> str:
         location = ".".join(str(part) for part in item.get("loc", ())) or "request"
         message = str(item.get("msg", "Invalid value"))
         issue: dict[str, object] = {"field": location, "message": message}
-        # Detect operations errors (schema validation failures within operation items)
-        if (
-            item.get("type") == "extra_forbidden"
-            and (location.startswith("operations.") or (location and location[0].isdigit()))
-        ):
+        if item.get("type") == "extra_forbidden" and location.startswith("operations."):
             issue["accepted_container"] = "operations[].parameters"
             schematic_operation_issue = True
         issues.append(issue)

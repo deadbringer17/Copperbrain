@@ -8,13 +8,12 @@ from typing import Any, TypeVar
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from copperbrain import server
 from copperbrain.errors import CopperbrainError
 from copperbrain.models import (
     BomLine,
-    ChangeOperation,
     ComponentCandidate,
     DrcReport,
     ErrorCode,
@@ -265,13 +264,25 @@ def test_non_schematic_validation_error_omits_the_operations_hint() -> None:
 
 
 def test_schematic_validation_error_keeps_the_operations_hint() -> None:
-    with pytest.raises(ValidationError) as raised:
-        TypeAdapter(list[ChangeOperation]).validate_python(
-            [{"kind": "add_component", "target": "R1", "lib_id": "Device:R", "x": 1, "y": 2}]
+    tool = mcp._tool_manager._tools["prepare_schematic_change"]
+    with pytest.raises(ToolError) as captured:
+        asyncio.run(
+            tool.run(
+                {
+                    "session_id": "s",
+                    "operations": [
+                        {
+                            "kind": "add_component",
+                            "target": "R1",
+                            "lib_id": "Device:R",
+                            "x": 1,
+                            "y": 2,
+                        }
+                    ],
+                }
+            )
         )
-
-    message = server._validation_message(raised.value)
-
+    message = str(captured.value)
     assert "operations[].parameters" in message
 
 
