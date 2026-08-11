@@ -36,3 +36,6 @@ copperbrain-output/
 .vscode/
 .idea/
 *.local.json
+
+# Subagent-driven-development scratch workspace
+.superpowers/
