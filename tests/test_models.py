@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from copperbrain.models import (
     ChangeOperation,
@@ -72,6 +72,26 @@ def test_connect_rejects_mixed_variants() -> None:
 )
 def test_connect_accepts_each_single_variant(parameters: dict[str, object]) -> None:
     assert ChangeOperation(kind="connect", target="sheet", parameters=parameters)
+
+
+def test_operation_schema_uses_anyof_and_self_describes_parameters() -> None:
+    schema = TypeAdapter(ChangeOperation).json_schema()
+
+    assert "anyOf" in schema
+    assert "oneOf" not in schema
+    description = schema["properties"]["parameters"]["description"]
+    for kind in ChangeOperation.PARAMETER_CONTRACTS:
+        assert kind in description
+    assert "lib_id" in description
+    assert "stub_length_mm" in description
+
+
+def test_operation_schema_documents_target_per_kind() -> None:
+    schema = TypeAdapter(ChangeOperation).json_schema()
+
+    description = schema["properties"]["target"]["description"]
+    assert "set_paper_size" in description
+    assert "ignored" in description.casefold()
 
 
 def test_utc_now_is_timezone_aware() -> None:

@@ -236,6 +236,17 @@ class ChangeOperation(FrozenModel):
             frozenset({"text", "x", "y"}),
         ),
     }
+    TARGET_CONTRACTS: ClassVar[dict[str, str]] = {
+        "add_component": "reference designator to create, for example R12",
+        "replace_component": "reference designator of the existing component to replace",
+        "update_property": "reference designator whose property changes",
+        "move_component": "reference designator to move",
+        "relayout_pin_label": "ignored; the component comes from parameters.reference",
+        "connect": "ignored; pass an empty string",
+        "label": "ignored; pass an empty string",
+        "no_connect": "ignored; the pin comes from parameters.reference and parameters.pin",
+        "set_paper_size": "ignored; pass an empty string",
+    }
     kind: Literal[
         "add_component",
         "replace_component",
@@ -250,7 +261,8 @@ class ChangeOperation(FrozenModel):
     target: str
     parameters: dict[str, str | int | float | bool] = Field(
         default_factory=dict,
-        description="Kind-specific parameters; inspect the operation oneOf variants for fields.",
+        description="Kind-specific parameters; see the parameters property description below "
+        "for the exact per-kind contract.",
     )
 
     @model_validator(mode="after")
@@ -331,16 +343,10 @@ class ChangeOperation(FrozenModel):
             }
             if required:
                 parameter_schema["required"] = sorted(required)
-            if kind == "connect":
-                parameter_schema["oneOf"] = [
-                    {"required": ["from_reference", "from_pin", "to_reference", "to_pin"]},
-                    {"required": ["reference", "pin", "x", "y"]},
-                    {"required": ["x1", "y1", "x2", "y2"]},
-                ]
-            elif kind == "label":
-                parameter_schema["oneOf"] = [
-                    {"required": ["text", "reference", "pin"]},
-                    {"required": ["text", "x", "y"]},
+            alternatives = cls.VARIANTS.get(kind)
+            if alternatives is not None:
+                parameter_schema["anyOf"] = [
+                    {"required": sorted(alternative)} for alternative in alternatives
                 ]
             elif kind == "set_paper_size":
                 parameter_properties["paper"] = {
@@ -365,7 +371,31 @@ class ChangeOperation(FrozenModel):
                     "additionalProperties": False,
                 }
             )
-        schema["oneOf"] = variants
+        schema["anyOf"] = variants
+        contract_lines: list[str] = []
+        for kind, (required, accepted) in cls.PARAMETER_CONTRACTS.items():
+            alternatives = cls.VARIANTS.get(kind)
+            if alternatives is not None:
+                shapes = " OR ".join(
+                    "+".join(sorted(alternative)) for alternative in alternatives
+                )
+                contract_lines.append(f"{kind}: exactly one of {shapes}")
+            else:
+                optional = sorted(accepted - required)
+                suffix = f" (optional: {', '.join(optional)})" if optional else ""
+                contract_lines.append(f"{kind}: {', '.join(sorted(required)) or 'none'}{suffix}")
+        schema["properties"]["parameters"]["description"] = (
+            "Kind-specific parameters. Required fields per kind — "
+            + "; ".join(contract_lines)
+            + ". Numeric fields: "
+            + ", ".join(sorted(cls.NUMERIC_PARAMETERS))
+            + ". Boolean fields: "
+            + ", ".join(sorted(cls.BOOLEAN_PARAMETERS))
+            + ". Every other field is a string. No field may be placed outside parameters."
+        )
+        schema["properties"]["target"]["description"] = "Per kind — " + "; ".join(
+            f"{kind}: {meaning}" for kind, meaning in cls.TARGET_CONTRACTS.items()
+        )
         return schema
 
 

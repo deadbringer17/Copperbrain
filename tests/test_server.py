@@ -225,7 +225,7 @@ def test_typed_request_parameters_publish_their_field_schema() -> None:
     assert definition["candidate_count"]["maximum"] == 3
 
     schematic = mcp._tool_manager._tools["prepare_schematic_change"].parameters
-    operations = schematic["$defs"]["ChangeOperation"]["oneOf"]
+    operations = schematic["$defs"]["ChangeOperation"]["anyOf"]
     add_component = next(item for item in operations if item["title"] == "add_component")
     parameters = add_component["properties"]["parameters"]
     assert parameters["required"] == ["lib_id", "x", "y"]
