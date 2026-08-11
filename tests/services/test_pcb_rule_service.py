@@ -149,6 +149,43 @@ def setup_existing(tmp_path: Path, root: Path) -> tuple[PcbRuleService, Path, st
     return service, project, session.id
 
 
+def test_validate_promotes_a_recovered_change_set(tmp_path: Path) -> None:
+    service, project, session = setup(tmp_path)
+    proposal = service.propose(session, ManufacturingProfile(), (requirement(),))
+    change = service.prepare(session, proposal)
+    assert change.status is ChangeStatus.VALIDATED
+
+    prepared = service._get(change.id)
+    prepared.change_set = prepared.change_set.model_copy(update={"status": ChangeStatus.PREPARED})
+    service._persist(prepared, project.parent)
+
+    assert service._get(change.id).change_set.status is ChangeStatus.PREPARED
+
+    validation, _drc = service.validate(change.id)
+
+    assert validation.valid is True
+    assert service._get(change.id).change_set.status is ChangeStatus.VALIDATED
+
+    # The promotion must survive an MCP restart, not just live in the in-memory cache.
+    restarted, _, _ = setup_existing(tmp_path, project.parent)
+    assert restarted._get(change.id).change_set.status is ChangeStatus.VALIDATED
+
+
+def test_validate_leaves_an_applied_change_set_untouched(tmp_path: Path) -> None:
+    service, _project, session = setup(tmp_path)
+    proposal = service.propose(session, ManufacturingProfile(), (requirement(),))
+    change = service.prepare(session, proposal)
+    applied = service.apply(change.id, confirmed=True, editor_closed=True)
+    assert applied.status is ChangeStatus.APPLIED
+
+    # apply() calls validate() internally after its own status check; an unguarded
+    # promotion here would corrupt an APPLIED change set mid-apply.
+    validation, _drc = service.validate(change.id)
+
+    assert validation.valid is True
+    assert service._get(change.id).change_set.status is ChangeStatus.APPLIED
+
+
 def test_apply_refuses_rule_file_that_appeared_after_prepare(tmp_path: Path) -> None:
     service, project, session = setup(tmp_path)
     proposal = service.propose(session, ManufacturingProfile(), (requirement(),))

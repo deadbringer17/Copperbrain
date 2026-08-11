@@ -710,7 +710,21 @@ class PcbRuleService:
             if session.pcb_file is not None
             else None
         )
-        return self._validate_workspace(session, project, rule, pcb, prepared.change_set.rule_set)
+        validation, drc = self._validate_workspace(
+            session, project, rule, pcb, prepared.change_set.rule_set
+        )
+        if prepared.change_set.status in {ChangeStatus.PREPARED, ChangeStatus.VALIDATED}:
+            prepared.change_set = prepared.change_set.model_copy(
+                update={
+                    "status": (
+                        ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED
+                    ),
+                    "validation_report": validation,
+                    "drc": drc,
+                }
+            )
+            self._persist(prepared, session.root)
+        return validation, drc
 
     def apply(
         self,

@@ -342,7 +342,7 @@ class PcbPhaseService:
         drc = run_drc(detect_kicad().selected_cli, pcb)
         new_errors = self._new_errors(baseline_drc, drc)
         complete_ok = routing.complete or not prepared.change_set.request.require_board_complete
-        return ValidationReport(
+        report = ValidationReport(
             valid=(
                 structural.valid
                 and drc.available
@@ -356,15 +356,35 @@ class PcbPhaseService:
                 "drc_command_ok": drc.error is None,
                 "drc_no_new_errors": not new_errors,
                 "board_routing_complete": routing.complete,
+                "board_completion_required": prepared.change_set.request.require_board_complete,
             },
             messages=(
                 *structural.messages,
+                *(
+                    (
+                        f"Aggregate PCB leaves {routing.unrouted_connection_count} "
+                        "connection(s) open",
+                    )
+                    if not complete_ok
+                    else ()
+                ),
                 *(
                     f"New DRC error: {code or 'unknown'}: {message} (x{count})"
                     for (code, message), count in new_errors.items()
                 ),
             ),
         )
+        if prepared.change_set.status in {ChangeStatus.PREPARED, ChangeStatus.VALIDATED}:
+            prepared.change_set = prepared.change_set.model_copy(
+                update={
+                    "status": (
+                        ChangeStatus.VALIDATED if report.valid else ChangeStatus.PREPARED
+                    ),
+                    "validation_report": report,
+                }
+            )
+            self._persist(prepared, session.root)
+        return report
 
     def apply(
         self, change_set_id: str, *, confirmed: bool, editor_closed: bool
