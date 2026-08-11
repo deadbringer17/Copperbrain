@@ -9,6 +9,7 @@ from copperbrain.errors import CopperbrainError
 from copperbrain.models import (
     ChangeStatus,
     DrcReport,
+    ErrorCode,
     GroundDomainRequest,
     GroundingPlan,
     GroundingRequest,
@@ -274,3 +275,26 @@ def test_grounding_separates_bridge_connected_domains_by_layer(
     assert change.grounding_analysis.complete
     assert change.grounding_analysis.bridges_connected
     assert all(item.complete for item in change.grounding_analysis.domains)
+
+
+def test_explicitly_named_net_bypasses_the_name_heuristic() -> None:
+    request = GroundingRequest(net_name="RETURN")
+
+    assert PcbGroundingService._target_nets(request, ("RETURN", "VCC")) == ("RETURN",)
+
+
+def test_explicitly_named_net_must_still_exist_on_the_board(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The existence check now lives in plan() (widened against every net with pads),
+    # not in _target_nets (which no longer validates at all — see resolution #3 in
+    # task-7-brief.md). This fixture board only has a "GND" net, so an explicitly
+    # named "RETURN" net must still be rejected as absent from the board.
+    service, _pcb, session = setup(tmp_path, monkeypatch)
+    request = GroundingRequest(net_name="RETURN")
+
+    with pytest.raises(CopperbrainError) as failure:
+        service.plan(session, request)
+
+    assert failure.value.error.code is ErrorCode.NOT_FOUND
+    assert failure.value.error.details["nets"] == ("RETURN",)

@@ -1554,10 +1554,50 @@ class PcbFinalizationResult(FrozenModel):
 class PcbPhaseRequest(FrozenModel):
     """One aggregate PCB recipe covered by the final PCB acceptance gate."""
 
+    layout: PcbLayoutPlan | None = Field(
+        default=None,
+        description=(
+            "Headless board initialization for a board that has no footprints yet: rectangular "
+            "outline, one placement per physical schematic footprint, optional M3 holes. Omit "
+            "for a board that already carries footprints."
+        ),
+    )
     placement_operations: tuple[PlacementOperation, ...] = ()
-    grounding: GroundingRequest = Field(default_factory=GroundingRequest)
-    routing_batches: Annotated[tuple[RoutingRequest, ...], Field(min_length=1)]
+    grounding: GroundingRequest | None = Field(
+        default=None,
+        description=(
+            "Reviewed ground-plane intent. Omit to leave existing copper untouched; a board "
+            "that already has ground zones needs replace_existing_planes=true to re-pour."
+        ),
+    )
+    routing_batches: tuple[RoutingRequest, ...] = Field(
+        default=(),
+        description=(
+            "Small homogeneous net batches. Keep high-current, high-voltage, differential, and "
+            "timing-critical nets out of generic batches. May be empty for a placement-only or "
+            "layout-only change set."
+        ),
+    )
     require_board_complete: bool = True
+
+    @model_validator(mode="after")
+    def at_least_one_stage(self) -> PcbPhaseRequest:
+        if not (
+            self.layout is not None
+            or self.placement_operations
+            or self.grounding is not None
+            or self.routing_batches
+        ):
+            raise ValueError(
+                "a PCB change set needs at least one of: layout, placement_operations, "
+                "grounding, routing_batches"
+            )
+        if self.layout is not None and self.layout.footprint_overrides:
+            raise ValueError(
+                "footprint_overrides change the schematic and belong to prepare_schematic_change "
+                "as update_property operations, not to the PCB acceptance gate"
+            )
+        return self
 
 
 class PcbPhaseChangeSet(FrozenModel):

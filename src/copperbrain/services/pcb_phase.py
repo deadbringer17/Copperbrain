@@ -213,22 +213,31 @@ class PcbPhaseService:
             semantic_diff.extend(placement_change.semantic_diff)
             workspace_session = workspace_projects.open_project(workspace)
 
-        grounding_change = grounding.prepare(workspace_session.id, request.grounding)
-        if grounding_change.status is not ChangeStatus.VALIDATED:
-            raise CopperbrainError(
-                ErrorCode.VALIDATION_FAILED,
-                "Aggregate PCB grounding did not validate",
-                details={"change_set_id": grounding_change.id},
+        reviewed_ground_planes: tuple[str, ...] = ()
+        if request.grounding is not None:
+            grounding_change = grounding.prepare(workspace_session.id, request.grounding)
+            if grounding_change.status is not ChangeStatus.VALIDATED:
+                raise CopperbrainError(
+                    ErrorCode.VALIDATION_FAILED,
+                    "Aggregate PCB grounding did not validate",
+                    details={"change_set_id": grounding_change.id},
+                )
+            grounding.apply(grounding_change.id, confirmed=True, editor_closed=True)
+            child_ids.append(grounding_change.id)
+            semantic_diff.extend(grounding_change.semantic_diff)
+            workspace_session = workspace_projects.open_project(workspace)
+            reviewed_ground_planes = tuple(
+                sorted(
+                    domain.net_name
+                    for domain in grounding_change.plan.domains
+                    if domain.plane_layers
+                )
             )
-        grounding.apply(grounding_change.id, confirmed=True, editor_closed=True)
-        child_ids.append(grounding_change.id)
-        semantic_diff.extend(grounding_change.semantic_diff)
-        workspace_session = workspace_projects.open_project(workspace)
-        reviewed_ground_planes = tuple(
-            sorted(
-                domain.net_name for domain in grounding_change.plan.domains if domain.plane_layers
-            )
-        )
+
+        if request.grounding is None:
+            workspace_pcb = workspace_session.pcb_file
+            assert workspace_pcb is not None
+            reviewed_ground_planes = self.adapter.zone_net_names(workspace_pcb)
 
         for batch in request.routing_batches:
             routing_batch = batch.model_copy(

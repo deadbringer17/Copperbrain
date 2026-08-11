@@ -289,3 +289,9 @@ def test_validate_leaves_an_applied_change_set_untouched(
 
     assert report.valid is True
     assert service._get(identifier).change_set.status is ChangeStatus.APPLIED
+
+
+def test_grounding_is_omitted_when_the_request_leaves_it_unset() -> None:
+    request = PcbPhaseRequest(routing_batches=(RoutingRequest(nets=("SIG",)),))
+
+    assert request.grounding is None
