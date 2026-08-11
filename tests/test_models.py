@@ -41,6 +41,39 @@ def test_change_operation_enforces_kind_specific_parameters() -> None:
         ChangeOperation(kind="add_component", target="U1", parameters={"lib_id": "Device:R"})
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"text": "VCC", "reference": "U1", "pin": "1", "x": 10.0, "y": 10.0},
+        {"text": "VCC"},
+    ],
+)
+def test_label_rejects_ambiguous_or_incomplete_parameters(parameters: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ChangeOperation(kind="label", target="sheet", parameters=parameters)
+
+
+def test_connect_rejects_mixed_variants() -> None:
+    with pytest.raises(ValidationError):
+        ChangeOperation(
+            kind="connect",
+            target="sheet",
+            parameters={"x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0, "reference": "U1", "pin": "1"},
+        )
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"from_reference": "U1", "from_pin": "1", "to_reference": "U2", "to_pin": "2"},
+        {"reference": "U1", "pin": "1", "x": 10.0, "y": 10.0},
+        {"x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0},
+    ],
+)
+def test_connect_accepts_each_single_variant(parameters: dict[str, object]) -> None:
+    assert ChangeOperation(kind="connect", target="sheet", parameters=parameters)
+
+
 def test_utc_now_is_timezone_aware() -> None:
     assert utc_now().tzinfo is UTC
 

@@ -225,6 +225,17 @@ class ChangeOperation(FrozenModel):
         "stub_length_mm",
     }
     BOOLEAN_PARAMETERS: ClassVar[set[str]] = {"hidden"}
+    VARIANTS: ClassVar[dict[str, tuple[frozenset[str], ...]]] = {
+        "connect": (
+            frozenset({"from_reference", "from_pin", "to_reference", "to_pin"}),
+            frozenset({"reference", "pin", "x", "y"}),
+            frozenset({"x1", "y1", "x2", "y2"}),
+        ),
+        "label": (
+            frozenset({"text", "reference", "pin"}),
+            frozenset({"text", "x", "y"}),
+        ),
+    }
     kind: Literal[
         "add_component",
         "replace_component",
@@ -248,22 +259,16 @@ class ChangeOperation(FrozenModel):
         supplied = set(self.parameters)
         missing = sorted(required - supplied)
         extra = sorted(supplied - accepted)
-        if self.kind == "connect":
-            variants = (
-                {"from_reference", "from_pin", "to_reference", "to_pin"},
-                {"reference", "pin", "x", "y"},
-                {"x1", "y1", "x2", "y2"},
-            )
-            if not any(variant <= supplied for variant in variants):
+        variants = self.VARIANTS.get(self.kind)
+        if variants is not None:
+            matched = [variant for variant in variants if variant <= supplied]
+            if len(matched) != 1:
+                readable = "; ".join("/".join(sorted(variant)) for variant in variants)
+                problem = "matches no variant" if not matched else "matches more than one variant"
                 raise ValueError(
-                    "connect parameters must match one of: from_reference/from_pin/"
-                    "to_reference/to_pin; reference/pin/x/y; x1/y1/x2/y2"
+                    f"{self.kind} parameters {problem}; supply exactly one of: {readable}"
                 )
-        elif self.kind == "label":
-            if not ({"text", "reference", "pin"} <= supplied or {"text", "x", "y"} <= supplied):
-                raise ValueError(
-                    "label parameters must contain text plus reference/pin or text plus x/y"
-                )
+            extra = sorted(supplied - matched[0])
         if missing or extra:
             parts = []
             if missing:
