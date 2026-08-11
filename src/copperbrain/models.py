@@ -225,6 +225,8 @@ class ChangeOperation(FrozenModel):
         "stub_length_mm",
     }
     BOOLEAN_PARAMETERS: ClassVar[set[str]] = {"hidden"}
+    PAPER_SIZES: ClassVar[tuple[str, ...]] = ("A4", "A3", "A2", "A1", "A0")
+    STUB_LENGTH_MIN_MM: ClassVar[float] = 0
     VARIANTS: ClassVar[dict[str, tuple[frozenset[str], ...]]] = {
         "connect": (
             frozenset({"from_reference", "from_pin", "to_reference", "to_pin"}),
@@ -317,15 +319,12 @@ class ChangeOperation(FrozenModel):
                 invalid_types.append(f"{name} must be a string")
         if invalid_types:
             raise ValueError(f"{self.kind} parameters: {'; '.join(invalid_types)}")
-        if self.kind == "set_paper_size" and self.parameters["paper"] not in {
-            "A4",
-            "A3",
-            "A2",
-            "A1",
-            "A0",
-        }:
-            raise ValueError("set_paper_size paper must be A4, A3, A2, A1, or A0")
-        if self.kind == "relayout_pin_label" and float(self.parameters["stub_length_mm"]) <= 0:
+        if self.kind == "set_paper_size" and self.parameters["paper"] not in self.PAPER_SIZES:
+            raise ValueError(f"set_paper_size paper must be one of {', '.join(self.PAPER_SIZES)}")
+        if (
+            self.kind == "relayout_pin_label"
+            and float(self.parameters["stub_length_mm"]) <= self.STUB_LENGTH_MIN_MM
+        ):
             raise ValueError("relayout_pin_label stub_length_mm must be greater than zero")
         return self
 
@@ -361,12 +360,12 @@ class ChangeOperation(FrozenModel):
             elif kind == "set_paper_size":
                 parameter_properties["paper"] = {
                     "type": "string",
-                    "enum": ["A4", "A3", "A2", "A1", "A0"],
+                    "enum": list(cls.PAPER_SIZES),
                 }
             elif kind == "relayout_pin_label":
                 parameter_properties["stub_length_mm"] = {
                     "type": "number",
-                    "exclusiveMinimum": 0,
+                    "exclusiveMinimum": cls.STUB_LENGTH_MIN_MM,
                 }
             variants.append(
                 {
@@ -382,6 +381,15 @@ class ChangeOperation(FrozenModel):
                 }
             )
         schema["anyOf"] = variants
+        field_hints: dict[str, str] = {
+            "paper": f"one of {', '.join(cls.PAPER_SIZES)}",
+            "stub_length_mm": f"> {cls.STUB_LENGTH_MIN_MM:g}",
+        }
+
+        def describe_field(name: str) -> str:
+            hint = field_hints.get(name)
+            return f"{name} ({hint})" if hint else name
+
         contract_lines: list[str] = []
         for kind, (required, accepted) in cls.PARAMETER_CONTRACTS.items():
             alternatives = cls.VARIANTS.get(kind)
@@ -392,8 +400,13 @@ class ChangeOperation(FrozenModel):
                 contract_lines.append(f"{kind}: exactly one of {shapes}")
             else:
                 optional = sorted(accepted - required)
-                suffix = f" (optional: {', '.join(optional)})" if optional else ""
-                contract_lines.append(f"{kind}: {', '.join(sorted(required)) or 'none'}{suffix}")
+                required_desc = ", ".join(describe_field(name) for name in sorted(required))
+                suffix = (
+                    f" (optional: {', '.join(describe_field(name) for name in optional)})"
+                    if optional
+                    else ""
+                )
+                contract_lines.append(f"{kind}: {required_desc or 'none'}{suffix}")
         schema["properties"]["parameters"]["description"] = (
             "Kind-specific parameters. Required fields per kind — "
             + "; ".join(contract_lines)
@@ -403,7 +416,7 @@ class ChangeOperation(FrozenModel):
             + ", ".join(sorted(cls.BOOLEAN_PARAMETERS))
             + ". Every other field is a string. No field may be placed outside parameters."
         )
-        schema["properties"]["target"]["description"] = "Per kind — " + "; ".join(
+        schema["properties"]["target"]["description"] = "Per kind — " + " | ".join(
             f"{kind}: {meaning}" for kind, meaning in cls.TARGET_CONTRACTS.items()
         )
         return schema

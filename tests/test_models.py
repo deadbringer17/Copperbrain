@@ -102,6 +102,9 @@ def test_operation_schema_uses_anyof_and_self_describes_parameters() -> None:
         assert kind in description
     assert "lib_id" in description
     assert "stub_length_mm" in description
+    for paper_size in ChangeOperation.PAPER_SIZES:
+        assert paper_size in description
+    assert "> 0" in description
 
 
 def test_operation_schema_documents_target_per_kind() -> None:
@@ -110,6 +113,10 @@ def test_operation_schema_documents_target_per_kind() -> None:
     description = schema["properties"]["target"]["description"]
     assert "set_paper_size" in description
     assert "ignored" in description.casefold()
+    entries = description.removeprefix("Per kind — ").split(" | ")
+    assert len(entries) == len(ChangeOperation.TARGET_CONTRACTS)
+    for kind in ChangeOperation.TARGET_CONTRACTS:
+        assert any(entry.startswith(f"{kind}: ") for entry in entries)
 
 
 def test_utc_now_is_timezone_aware() -> None:
