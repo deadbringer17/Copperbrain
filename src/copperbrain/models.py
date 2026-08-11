@@ -269,28 +269,38 @@ class ChangeOperation(FrozenModel):
     def validate_parameter_contract(self) -> ChangeOperation:
         required, accepted = self.PARAMETER_CONTRACTS[self.kind]
         supplied = set(self.parameters)
-        missing = sorted(required - supplied)
-        extra = sorted(supplied - accepted)
         variants = self.VARIANTS.get(self.kind)
         if variants is not None:
             matched = [variant for variant in variants if variant <= supplied]
             if len(matched) != 1:
                 readable = "; ".join("/".join(sorted(variant)) for variant in variants)
-                problem = "matches no variant" if not matched else "matches more than one variant"
+                problem = "match no variant" if not matched else "match more than one variant"
                 raise ValueError(
                     f"{self.kind} parameters {problem}; supply exactly one of: {readable}"
                 )
-            extra = sorted(supplied - matched[0])
-        if missing or extra:
-            parts = []
-            if missing:
-                parts.append(f"missing {', '.join(missing)}")
+            matched_variant = matched[0]
+            extra = sorted(supplied - matched_variant)
             if extra:
-                parts.append(f"unsupported {', '.join(extra)}")
-            raise ValueError(
-                f"{self.kind} parameters: {'; '.join(parts)}; accepted fields: "
-                f"{', '.join(sorted(accepted))}"
-            )
+                matched_desc = "/".join(sorted(matched_variant))
+                raise ValueError(
+                    f"{self.kind} parameters mixed variants: matched {matched_desc} but also "
+                    f"supplied {', '.join(extra)} from a different variant; supply parameters "
+                    f"for exactly one variant, not a mix; accepted fields for the {matched_desc} "
+                    f"variant: {matched_desc}"
+                )
+        else:
+            missing = sorted(required - supplied)
+            extra = sorted(supplied - accepted)
+            if missing or extra:
+                parts = []
+                if missing:
+                    parts.append(f"missing {', '.join(missing)}")
+                if extra:
+                    parts.append(f"unsupported {', '.join(extra)}")
+                raise ValueError(
+                    f"{self.kind} parameters: {'; '.join(parts)}; accepted fields: "
+                    f"{', '.join(sorted(accepted))}"
+                )
         invalid_types = []
         for name, value in self.parameters.items():
             if name in self.NUMERIC_PARAMETERS and (

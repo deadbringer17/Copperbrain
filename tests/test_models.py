@@ -54,11 +54,29 @@ def test_label_rejects_ambiguous_or_incomplete_parameters(parameters: dict[str, 
 
 
 def test_connect_rejects_mixed_variants() -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="mixed variants"):
         ChangeOperation(
             kind="connect",
             target="sheet",
             parameters={"x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0, "reference": "U1", "pin": "1"},
+        )
+
+
+def test_connect_multi_match_raises_distinct_message() -> None:
+    with pytest.raises(ValidationError, match="match more than one variant"):
+        ChangeOperation(
+            kind="connect",
+            target="sheet",
+            parameters={
+                "from_reference": "U1",
+                "from_pin": "1",
+                "to_reference": "U2",
+                "to_pin": "2",
+                "reference": "U3",
+                "pin": "3",
+                "x": 1.0,
+                "y": 2.0,
+            },
         )
 
 
