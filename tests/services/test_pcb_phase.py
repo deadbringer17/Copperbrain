@@ -11,6 +11,7 @@ from copperbrain.errors import CopperbrainError
 from copperbrain.models import (
     ChangeStatus,
     DrcReport,
+    DrcViolation,
     PcbPhaseChangeSet,
     PcbPhaseRequest,
     RoutingRequest,
@@ -153,6 +154,83 @@ def test_validate_promotes_a_recovered_change_set(
     # The promotion must survive an MCP restart, not just live in the in-memory cache.
     restarted = PcbPhaseService(ProjectService(), data_dir, backend)
     assert restarted._get(identifier).change_set.status is ChangeStatus.VALIDATED
+
+
+def test_validate_demotes_a_change_set_that_stops_validating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+
+    data_dir = tmp_path / "private"
+    identifier = uuid.uuid4().hex
+    workspace = data_dir / "workspaces" / identifier
+    shutil.copytree(project_root, workspace)
+
+    backend = cast(RoutingBackend, object())
+    service = PcbPhaseService(projects, data_dir, backend)
+
+    monkeypatch.setattr(
+        pcb_phase, "detect_kicad", lambda: SimpleNamespace(selected_cli=Path("kicad-cli"))
+    )
+
+    # The baseline (live) board comes back clean; the workspace copy reports a new
+    # blocking DRC error, so the re-validation must find a regression and fail.
+    def run_drc_stub(cli: Path, pcb: Path | None) -> DrcReport:
+        if pcb == session.pcb_file:
+            return DrcReport(available=True)
+        return DrcReport(
+            available=True,
+            violations=(
+                DrcViolation(code="clearance", message="Clearance violation", severity="error"),
+            ),
+        )
+
+    monkeypatch.setattr(pcb_phase, "run_drc", run_drc_stub)
+
+    request = PcbPhaseRequest(
+        routing_batches=(RoutingRequest(nets=("/SIG",), require_complete=False),),
+        require_board_complete=False,
+    )
+    change_set = PcbPhaseChangeSet(
+        id=identifier,
+        session_id=session.id,
+        project_hash=aggregate_hash(session.hashes),
+        request=request,
+        affected_files=(session.pcb_file,),
+        source_hashes=session.hashes,
+        child_change_set_ids=(uuid.uuid4().hex,),
+        metrics_run_ids=(),
+        semantic_diff=("Composed grounding and one routing batch",),
+        risks=("Engineering review remains required",),
+        # This is what prepare() recorded when the workspace last validated cleanly.
+        # A DRC regression discovered on re-validation must demote this back to
+        # PREPARED rather than leaving it (wrongly) VALIDATED for apply() to accept.
+        validation_report=ValidationReport(valid=True),
+        drc=DrcReport(available=True),
+        routing_analysis=service.adapter.analyze_routing(session.pcb_file, session.id),
+        preview_directory=project_root / "copperbrain-output" / "previews" / "pcb",
+        status=ChangeStatus.VALIDATED,
+    )
+    prepared = _PreparedPcbPhase(change_set=change_set, workspace=workspace)
+    service._changes[identifier] = prepared
+    service._persist(prepared, project_root)
+
+    assert service._get(identifier).change_set.status is ChangeStatus.VALIDATED
+
+    report = service.validate(identifier)
+
+    assert report.valid is False
+    assert service._get(identifier).change_set.status is ChangeStatus.PREPARED
+
+    # The demotion must survive an MCP restart, not just live in the in-memory cache.
+    restarted = PcbPhaseService(ProjectService(), data_dir, backend)
+    assert restarted._get(identifier).change_set.status is ChangeStatus.PREPARED
 
 
 def test_validate_leaves_an_applied_change_set_untouched(

@@ -171,6 +171,30 @@ def test_validate_promotes_a_recovered_change_set(tmp_path: Path) -> None:
     assert restarted._get(change.id).change_set.status is ChangeStatus.VALIDATED
 
 
+def test_validate_demotes_a_change_set_that_stops_validating(tmp_path: Path) -> None:
+    service, project, session = setup(tmp_path)
+    proposal = service.propose(session, ManufacturingProfile(), (requirement(),))
+    change = service.prepare(session, proposal)
+    assert change.status is ChangeStatus.VALIDATED
+
+    # Corrupt the workspace's persisted rule file after prepare() so a real
+    # re-validation genuinely fails structural parsing (managed markers and rule
+    # syntax are both gone), rather than us forcing the status by hand.
+    prepared = service._get(change.id)
+    rule_file = prepared.workspace / "demo.kicad_dru"
+    assert rule_file.is_file()
+    rule_file.write_text("not a rule file", encoding="utf-8")
+
+    validation, _drc = service.validate(change.id)
+
+    assert validation.valid is False
+    assert service._get(change.id).change_set.status is ChangeStatus.PREPARED
+
+    # The demotion must survive an MCP restart, not just live in the in-memory cache.
+    restarted, _, _ = setup_existing(tmp_path, project.parent)
+    assert restarted._get(change.id).change_set.status is ChangeStatus.PREPARED
+
+
 def test_validate_leaves_an_applied_change_set_untouched(tmp_path: Path) -> None:
     service, _project, session = setup(tmp_path)
     proposal = service.propose(session, ManufacturingProfile(), (requirement(),))
@@ -178,8 +202,9 @@ def test_validate_leaves_an_applied_change_set_untouched(tmp_path: Path) -> None
     applied = service.apply(change.id, confirmed=True, editor_closed=True)
     assert applied.status is ChangeStatus.APPLIED
 
-    # apply() calls validate() internally after its own status check; an unguarded
-    # promotion here would corrupt an APPLIED change set mid-apply.
+    # PcbRuleService.apply() never calls validate() internally, but a caller can still
+    # invoke validate_pcb_rule_change() directly on an already-applied change set; the
+    # guard must keep that a no-op instead of silently reverting it to PREPARED.
     validation, _drc = service.validate(change.id)
 
     assert validation.valid is True
