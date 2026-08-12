@@ -443,6 +443,9 @@ def rollback_accepted_phase(
     this same phase; it is not an arbitrary ID. Restores that byte-exact snapshot only when the
     user asked to undo the phase. For an existing project, the response includes a refreshed
     session_id because rollback invalidates the source hashes held by the previous session.
+
+    editor_closed is ignored for phase="project_creation": that rollback removes the created
+    project instead of editing files KiCad may have open.
     """
     if phase == "project_creation":
         creation_rollback = project_creation.rollback(change_set_id, confirmed=True)
