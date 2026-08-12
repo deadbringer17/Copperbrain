@@ -400,16 +400,22 @@ def test_aggregate_acceptance_transport_wrappers(monkeypatch: pytest.MonkeyPatch
     )
     monkeypatch.setattr(server.projects, "open_project", lambda root: SimpleNamespace(id="fresh"))
 
-    assert call(server.accept_schematic("c", "project_creation", True))["ok"]
-    assert call(server.accept_schematic("c", "schematic", True, verbosity="full"))["ok"]
+    assert call(server.accept_schematic("c", "project_creation", True, True))["ok"]
+    assert call(server.accept_schematic("c", "schematic", True, True, verbosity="full"))["ok"]
     assert call(server.accept_design_rules("c", True, True))["ok"]
     request = {"routing_batches": [{"nets": ["/SIG"]}]}
     assert call(server.prepare_pcb_acceptance("s", request))["ok"]
     assert call(server.validate_pcb_acceptance("c"))["ok"]
     assert call(server.accept_pcb("c", True, True))["ok"]
-    rollback = call(server.rollback_accepted_phase("pcb", "c"))
+    rollback = call(server.rollback_accepted_phase("pcb", "c", True))
     assert rollback["status"] == "rolled_back"
     assert rollback["session_id"] == "fresh"
+
+
+def test_every_acceptance_gate_requires_an_editor_attestation() -> None:
+    for name in ("accept_schematic", "accept_design_rules", "accept_pcb"):
+        schema = server.mcp._tool_manager._tools[name].parameters
+        assert "editor_closed" in schema["required"], name
 
 
 def test_resolve_asset_preserves_local_path_and_rejects_url_extension() -> None:

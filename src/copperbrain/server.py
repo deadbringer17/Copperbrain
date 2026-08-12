@@ -339,7 +339,7 @@ def accept_schematic(
     change_set_id: str,
     change_kind: SchematicChangeKind,
     confirmed: bool,
-    editor_closed: bool = True,
+    editor_closed: bool,
     verbosity: ResponseVerbosity = "summary",
 ) -> dict[str, object]:
     """First and only schematic-phase acceptance, including optional project creation.
@@ -347,6 +347,9 @@ def accept_schematic(
     Applies a change set prepared by prepare_project_creation or prepare_schematic_change after
     the user reviewed its preview. Set confirmed only on explicit user consent, and editor_closed
     only once the user has saved and closed the KiCad schematic editor.
+
+    editor_closed is ignored for change_kind="project_creation": that phase creates files in a
+    directory KiCad has never opened.
     """
     if change_kind == "project_creation":
         return project_creation.apply(change_set_id, confirmed=confirmed).model_dump(mode="json")
@@ -432,7 +435,7 @@ def accept_pcb(
 def rollback_accepted_phase(
     phase: AcceptedPhase,
     change_set_id: AcceptedChangeSetId,
-    editor_closed: bool = True,
+    editor_closed: bool,
 ) -> dict[str, object]:
     """Explicit recovery command; invoking it is the rollback confirmation, not a fourth gate.
 
