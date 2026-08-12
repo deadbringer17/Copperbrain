@@ -25,6 +25,28 @@ def _runtime(root: Path, version: str = "0.18.2") -> Path:
     return runtime
 
 
+def test_rediscover_picks_up_a_runtime_installed_after_construction(tmp_path: Path) -> None:
+    """The server builds one adapter at import time; a later install must still be visible."""
+    adapter = KiCadRoutingToolsAdapter.discover(tmp_path)
+
+    assert adapter.runtime_root is None
+
+    runtime = _runtime(tmp_path, "1.2.0")
+    adapter.rediscover()
+
+    assert adapter.runtime_root == runtime
+
+
+def test_rediscover_is_inert_on_a_directly_constructed_adapter(tmp_path: Path) -> None:
+    """Only discover() records where to look, so a hand-built adapter cannot silently re-probe."""
+    _runtime(tmp_path, "1.2.0")
+    adapter = KiCadRoutingToolsAdapter(runtime_root=None)
+
+    adapter.rediscover()
+
+    assert adapter.runtime_root is None
+
+
 def test_discovery_selects_newest_managed_runtime(tmp_path: Path) -> None:
     older = _runtime(tmp_path, "0.17.0")
     newest = _runtime(tmp_path, "0.18.2")

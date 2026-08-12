@@ -127,6 +127,22 @@ class KiCadRoutingToolsAdapter:
         self.stall_seconds = stall_seconds
         self.runner = runner
         self.poll_interval_seconds = poll_interval_seconds
+        #: Retained so a backend installed after this adapter was built can still be found.
+        #: Only discover() populates them; a directly constructed adapter cannot re-probe.
+        self.data_dir: Path | None = None
+        self.explicit_root: Path | None = None
+
+    def rediscover(self) -> None:
+        """Re-probe for a runtime installed after this adapter was constructed.
+
+        The server builds one adapter at import time and shares it, so without this a backend
+        installed mid-session stays invisible until the MCP server restarts.
+        """
+        if self.data_dir is None:
+            return
+        roots = _candidate_roots(self.data_dir, self.explicit_root)
+        self.runtime_root = roots[0] if roots else None
+        self.kicad_python_path = _kicad_python()
 
     @classmethod
     def discover(
@@ -139,13 +155,16 @@ class KiCadRoutingToolsAdapter:
         stall_seconds: float = 180,
     ) -> KiCadRoutingToolsAdapter:
         roots = _candidate_roots(data_dir, explicit_root)
-        return cls(
+        adapter = cls(
             runtime_root=roots[0] if roots else None,
             python_path=explicit_python,
             kicad_python_path=_kicad_python(),
             timeout_seconds=timeout_seconds,
             stall_seconds=stall_seconds,
         )
+        adapter.data_dir = data_dir
+        adapter.explicit_root = explicit_root
+        return adapter
 
     def status(self) -> RoutingBackendStatus:
         missing: list[str] = []

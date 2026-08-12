@@ -793,7 +793,9 @@ def get_routing_backend_status() -> dict[str, object]:
     """Report managed KiCadRoutingTools, Rust core, and KiCad bridge availability.
 
     Check this before planning routing: when the backend is unavailable there is no fallback.
+    Each call re-probes, so it also picks up a backend installed after the server started.
     """
+    routing_backend.rediscover()
     return pcb_routing.backend_status().model_dump(mode="json")
 
 
