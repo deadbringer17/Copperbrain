@@ -1,3 +1,4 @@
+import errno
 import shutil
 import uuid
 from pathlib import Path
@@ -16,9 +17,13 @@ from copperbrain.models import (
     ChangeStatus,
     DrcReport,
     DrcViolation,
+    ErcReport,
+    ErrorCode,
+    PcbLayoutChangeSet,
     PcbLayoutPlan,
     PcbPhaseChangeSet,
     PcbPhaseRequest,
+    PlacementAnalysis,
     PlacementOperation,
     ProjectCreationSpec,
     ProjectSession,
@@ -28,6 +33,7 @@ from copperbrain.models import (
 )
 from copperbrain.services import pcb_phase
 from copperbrain.services.outputs import publish_preview
+from copperbrain.services.pcb_layout import PcbLayoutService
 from copperbrain.services.pcb_phase import PcbPhaseService, _PreparedPcbPhase
 from copperbrain.services.pcb_routing import PcbRoutingService
 from copperbrain.services.projects import ProjectService, aggregate_hash
@@ -295,6 +301,180 @@ def test_rollback_deletes_files_the_change_created_and_restores_the_rest(
     assert rolled_back.status is ChangeStatus.ROLLED_BACK
     assert session.pcb_file.read_bytes() == original
     assert not rules.exists()
+
+
+def test_layout_stage_refuses_a_file_the_pcb_gate_cannot_carry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unrecognised affected file must refuse, not be silently dropped.
+
+    A child stage's affected_files is its declaration of what has to reach the live
+    project. Dropping an entry would leave the live project differing from the very
+    workspace that was DRC'd, previewed, and approved -- the exact failure this gate
+    exists to prevent -- so the allowlist refuses by construction instead of relying
+    on a validator in another module.
+    """
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+
+    plan = PcbLayoutPlan(
+        outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+        placements=(PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),),
+    )
+
+    def fake_prepare(
+        self: PcbLayoutService, session_id: str, layout_plan: PcbLayoutPlan
+    ) -> PcbLayoutChangeSet:
+        layout_session = self.projects.get_session(session_id)
+        assert layout_session.pcb_file is not None
+        return PcbLayoutChangeSet(
+            id=uuid.uuid4().hex,
+            session_id=session_id,
+            project_hash=aggregate_hash(layout_session.hashes),
+            plan=layout_plan,
+            # A stage that grew a schematic-affecting output: the PCB gate cannot
+            # carry a .kicad_sch, so it must refuse the whole change set.
+            affected_files=(layout_session.pcb_file, layout_session.schematic_files[0]),
+            source_hashes=layout_session.hashes,
+            semantic_diff=("initialize rectangular PCB 60 x 40 mm",),
+            risks=("The generated PCB is intentionally unrouted",),
+            validation_report=ValidationReport(valid=True),
+            erc=ErcReport(available=True),
+            drc=DrcReport(available=True),
+            placement_analysis=PlacementAnalysis(session_id=session_id, score=100),
+            preview_directory=tmp_path / "preview",
+            status=ChangeStatus.VALIDATED,
+        )
+
+    applied: list[str] = []
+
+    def fail_if_applied(
+        self: PcbLayoutService, change_set_id: str, *, confirmed: bool, editor_closed: bool
+    ) -> PcbLayoutChangeSet:
+        applied.append(change_set_id)
+        raise AssertionError("the refusal must happen before the workspace is mutated")
+
+    monkeypatch.setattr(PcbLayoutService, "prepare", fake_prepare)
+    monkeypatch.setattr(PcbLayoutService, "apply", fail_if_applied)
+
+    service = PcbPhaseService(
+        projects, tmp_path / "private", cast(RoutingBackend, _StubRoutingBackend())
+    )
+    request = PcbPhaseRequest(layout=plan, require_board_complete=False)
+
+    with pytest.raises(CopperbrainError, match="cannot apply") as caught:
+        service.prepare(session.id, request)
+
+    assert caught.value.error.code is ErrorCode.CONFLICT
+    assert caught.value.error.details["file"] == "placement.kicad_sch"
+    assert not applied
+
+
+def test_is_absent_never_calls_an_unreadable_file_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a real absence may classify a file as created.
+
+    Misclassifying an existing-but-unreadable file would make rollback unlink a file
+    the user actually had, with no snapshot entry to restore it from. This is the
+    single route by which a pre-existing file can reach a delete, so it must fail
+    loudly instead of guessing.
+    """
+    present = tmp_path / "present.kicad_dru"
+    present.write_text("(version 1)\n", encoding="utf-8")
+
+    assert pcb_phase._is_absent(tmp_path / "missing.kicad_dru") is True
+    assert pcb_phase._is_absent(present) is False
+
+    def unstattable(self: Path, *args: object, **kwargs: object) -> object:
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(Path, "stat", unstattable)
+
+    # This is the trap: for the errors pathlib deliberately ignores -- a stale
+    # descriptor, a not-ready network share -- is_file() answers "missing" for a
+    # file that is really there. _is_absent must propagate instead.
+    assert present.is_file() is False
+    with pytest.raises(OSError, match="bad file descriptor"):
+        pcb_phase._is_absent(present)
+
+
+def test_apply_unwinds_a_partial_copy_and_leaves_no_created_file_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mid-loop copy failure must restore what existed and remove what it created."""
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+    original = session.pcb_file.read_bytes()
+
+    rules = project_root / "placement.kicad_dru"
+    assert not rules.exists()
+
+    data_dir = tmp_path / "private"
+    identifier = uuid.uuid4().hex
+    workspace = data_dir / "workspaces" / identifier
+    shutil.copytree(project_root, workspace)
+    workspace_pcb = workspace / session.pcb_file.relative_to(session.root)
+    workspace_pcb.write_bytes(original + b"\n")
+    (workspace / "placement.kicad_dru").write_text("(version 1)\n", encoding="utf-8")
+
+    backend = cast(RoutingBackend, object())
+    service = PcbPhaseService(projects, data_dir, backend)
+    change_set = PcbPhaseChangeSet(
+        id=identifier,
+        session_id=session.id,
+        project_hash=aggregate_hash(session.hashes),
+        request=PcbPhaseRequest(
+            layout=PcbLayoutPlan(
+                outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+                placements=(PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),),
+            ),
+            require_board_complete=False,
+        ),
+        affected_files=(session.pcb_file, rules),
+        source_hashes=session.hashes,
+        child_change_set_ids=(uuid.uuid4().hex,),
+        semantic_diff=("initialize rectangular PCB 60 x 40 mm",),
+        risks=("Engineering review remains required",),
+        validation_report=ValidationReport(valid=True),
+        drc=DrcReport(available=True),
+        routing_analysis=service.adapter.analyze_routing(session.pcb_file, session.id),
+        preview_directory=project_root / "copperbrain-output" / "previews" / "pcb",
+        status=ChangeStatus.VALIDATED,
+    )
+    prepared = _PreparedPcbPhase(change_set=change_set, workspace=workspace)
+    service._changes[identifier] = prepared
+    service._persist(prepared, project_root)
+    publish_preview(workspace, project_root, identifier, phase="pcb")
+    monkeypatch.setattr(service, "validate", lambda _identifier: ValidationReport(valid=True))
+
+    real_atomic_copy = pcb_phase._atomic_copy
+
+    def failing_copy(source: Path, destination: Path) -> None:
+        if destination == rules:
+            # A copy that got far enough to put the new file in place and then
+            # failed. The created file must not survive the unwind.
+            destination.write_text("half written", encoding="utf-8")
+            raise OSError("simulated copy failure")
+        real_atomic_copy(source, destination)
+
+    monkeypatch.setattr(pcb_phase, "_atomic_copy", failing_copy)
+
+    with pytest.raises(OSError, match="simulated copy failure"):
+        service.apply(identifier, confirmed=True, editor_closed=True)
+
+    assert session.pcb_file.read_bytes() == original
+    assert not rules.exists()
+    assert service._get(identifier).change_set.status is ChangeStatus.VALIDATED
 
 
 def test_validate_promotes_a_recovered_change_set(

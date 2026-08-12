@@ -48,6 +48,23 @@ class _PreparedPcbPhase:
     created_files: tuple[Path, ...] = ()
 
 
+def _is_absent(path: Path) -> bool:
+    """Report whether a path is genuinely missing rather than merely unreadable.
+
+    ``Path.is_file()`` answers ``False`` for a whole family of stat failures it
+    deems ignorable -- a stale descriptor, a not-ready or unresolvable network
+    share -- so a file that exists but cannot be stat'd would be mistaken for one
+    this change created, and rollback would delete a file the user actually had.
+    Only a real absence counts here; every other error propagates and aborts the
+    apply before anything is written.
+    """
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _atomic_copy(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
@@ -249,15 +266,32 @@ class PcbPhaseService:
                         "messages": layout_change.validation_report.messages,
                     },
                 )
+            # A child stage's affected_files declares what must reach the live project
+            # for the change to be coherent. Refuse anything this gate cannot carry
+            # rather than dropping it, which would leave the live project silently
+            # different from the workspace that was DRC'd, previewed, and approved.
+            # These are workspace paths; prepare() translates them to live paths below.
+            for workspace_file in layout_change.affected_files:
+                if workspace_file.suffix == ".kicad_pcb":
+                    continue  # already carried by live_pcb
+                if workspace_file.suffix == ".kicad_dru":
+                    extra_affected.append(workspace_file)
+                    continue
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "Layout stage reported a file the PCB gate cannot apply",
+                    actionable_hint=(
+                        "Schematic-affecting changes belong to prepare_schematic_change, "
+                        "not the PCB acceptance gate."
+                    ),
+                    details={
+                        "change_set_id": layout_change.id,
+                        "file": workspace_file.name,
+                    },
+                )
             layout.apply(layout_change.id, confirmed=True, editor_closed=True)
             child_ids.append(layout_change.id)
             semantic_diff.extend(layout_change.semantic_diff)
-            # These are workspace paths; prepare() translates them to live paths below.
-            extra_affected.extend(
-                workspace_file
-                for workspace_file in layout_change.affected_files
-                if workspace_file.suffix == ".kicad_dru"
-            )
             workspace_session = workspace_projects.open_project(workspace)
 
         if request.placement_operations:
@@ -493,14 +527,14 @@ class PcbPhaseService:
         snapshot.mkdir(parents=True, exist_ok=False)
         # A layout stage can introduce a file the live project never had. It has no
         # snapshot entry, so record it now: rollback deletes it instead of restoring.
-        created = tuple(
-            affected for affected in change_set.affected_files if not affected.is_file()
-        )
+        created = tuple(affected for affected in change_set.affected_files if _is_absent(affected))
         for affected in change_set.affected_files:
             relative = affected.relative_to(session.root)
             destination = snapshot / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if affected.is_file():
+            # Driven by `created` rather than a second probe: the snapshot and the
+            # delete-on-rollback set must never disagree about a single file.
+            if affected not in created:
                 shutil.copy2(affected, destination)
         try:
             for affected in change_set.affected_files:
