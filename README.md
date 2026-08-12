@@ -273,11 +273,12 @@ thermal, return-path, EMC, SI/PI, stackup, or DFM certification.
 
 ## Headless PCB initialization via MCP
 
-For an empty board, the internal layout composer accepts a typed rectangular outline, one
-placement for every physical schematic footprint, optional fixed M3 mounting holes, and explicit
-footprint overrides. It synchronizes footprints, builds the unrouted PCB, and runs comparative
-ERC/DRC and placement analysis inside the aggregate workspace without publishing an intermediate
-preview. There is no separate layout preview or acceptance.
+For an empty board, `prepare_pcb_acceptance` accepts an optional `layout` stage: a typed
+rectangular outline, one placement for every physical schematic footprint, and optional fixed M3
+mounting holes. It synchronizes footprints, builds the unrouted PCB, and runs comparative ERC/DRC
+inside the aggregate workspace. There is no separate layout preview or acceptance — it is covered
+by the single PCB gate. Footprint substitutions are a schematic change: send them to
+`prepare_schematic_change` as `update_property` operations before preparing the PCB.
 
 The bounded motor-driver reference helpers demonstrate this flow for a provisional 12 V,
 20 A brushed-DC H-bridge using DRV8701, four external 60 V MOSFETs, ATtiny1616, half-duplex

@@ -837,3 +837,11 @@ def test_a_truncated_asset_cache_entry_is_downloaded_again(
 
     assert _resolve_asset(url, "datasheet") == cached
     assert downloaded == [url]
+
+
+def test_pcb_acceptance_documents_the_layout_stage() -> None:
+    tool = mcp._tool_manager._tools["prepare_pcb_acceptance"]
+    description = tool.description or ""
+
+    assert "layout" in description
+    assert "footprint" in description

@@ -78,9 +78,9 @@ the returned preview and risks -> validate -> accept.
 
 There are exactly three acceptance gates, and each one needs explicit user consent for
 `confirmed`: accept_schematic (scaffold or schematic), accept_design_rules (widths, clearances,
-vias, netclasses), and accept_pcb (one aggregate placement + grounding + routing change set built
-by prepare_pcb_acceptance). Never pass confirmed=true on your own initiative, and only pass
-editor_closed=true after the user has saved and closed the relevant KiCad editor.
+vias, netclasses), and accept_pcb (one aggregate change set built by prepare_pcb_acceptance from
+optional layout, placement, grounding, and routing stages). A newly created project has an empty
+board: its first prepare_pcb_acceptance needs a `layout` stage.
 
 rollback_accepted_phase is an explicit recovery command, not a fourth gate.
 
@@ -386,12 +386,15 @@ def prepare_pcb_acceptance(
     session_id: str,
     request: PcbPhaseRequest,
 ) -> dict[str, object]:
-    """Compose placement, grounding, and reviewed routing batches into one PCB preview.
+    """Compose layout, placement, grounding, and reviewed routing into one PCB preview.
 
-    Mutates only a private workspace and republishes the project's pcb preview; the board itself
-    is untouched until accept_pcb. Route in small homogeneous batches rather than one whole-board
-    request, and keep high-current, high-voltage, differential, and timing-critical nets out of
-    generic batches.
+    Supply `layout` when the board has no footprints yet — after project creation the board is
+    empty, and this stage synchronizes footprints from the schematic, draws the rectangular
+    outline, and adds mounting holes. Omit it for a board that already carries footprints. Every
+    other stage is optional too; supply at least one. Mutates only a private workspace and
+    republishes the project's pcb preview; the board itself is untouched until accept_pcb. Route
+    in small homogeneous batches rather than one whole-board request, and keep high-current,
+    high-voltage, differential, and timing-critical nets out of generic batches.
     """
     normalized = PcbPhaseRequest.model_validate(request)
     return pcb_phase.prepare(session_id, normalized).model_dump(mode="json")
