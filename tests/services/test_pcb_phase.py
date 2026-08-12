@@ -20,6 +20,7 @@ from copperbrain.models import (
 from copperbrain.services import pcb_phase
 from copperbrain.services.outputs import publish_preview
 from copperbrain.services.pcb_phase import PcbPhaseService, _PreparedPcbPhase
+from copperbrain.services.pcb_routing import PcbRoutingService
 from copperbrain.services.projects import ProjectService, aggregate_hash
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "kicad10_placement"
@@ -295,3 +296,66 @@ def test_grounding_is_omitted_when_the_request_leaves_it_unset() -> None:
     request = PcbPhaseRequest(routing_batches=(RoutingRequest(nets=("SIG",)),))
 
     assert request.grounding is None
+
+
+def test_prepare_excludes_existing_zone_nets_when_grounding_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipping grounding on a board that already has copper zones must still keep
+    the router off those nets: their zone nets have to reach every routing batch's
+    excluded_plane_nets, or the router will try to route straight through a pour."""
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+
+    # The shared fixture board has zero zones and only a "GND" net. Inject a
+    # pre-existing GND copper zone directly into the live board, the way a prior
+    # prepare_pcb_acceptance (or a hand-drawn pour) would have left it.
+    pcb = project_root / "placement.kicad_pcb"
+    text = pcb.read_text(encoding="utf-8-sig")
+    zone = (
+        '  (zone (net 1) (net_name "GND") (layer "F.Cu") '
+        "(polygon (pts (xy 0.5 0.5) (xy 39.5 0.5) (xy 39.5 29.5) (xy 0.5 29.5))))"
+    )
+    closing = text.rfind(")")
+    pcb.write_text(text[:closing].rstrip() + "\n" + zone + "\n)\n", encoding="utf-8")
+
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+
+    data_dir = tmp_path / "private"
+
+    class _StubRoutingBackend:
+        """Only refill_zones is touched before the monkeypatched propose() short-circuits."""
+
+        def refill_zones(self, pcb: Path) -> None:
+            pass
+
+    backend = cast(RoutingBackend, _StubRoutingBackend())
+    service = PcbPhaseService(projects, data_dir, backend)
+
+    captured: list[RoutingRequest] = []
+
+    class _StopAfterCapture(Exception):
+        pass
+
+    def fake_propose(
+        self: PcbRoutingService, session_id: str, request: RoutingRequest
+    ) -> object:
+        captured.append(request)
+        raise _StopAfterCapture
+
+    monkeypatch.setattr(PcbRoutingService, "propose", fake_propose)
+
+    request = PcbPhaseRequest(
+        routing_batches=(RoutingRequest(nets=("/SIG",), require_complete=False),),
+        require_board_complete=False,
+    )
+
+    with pytest.raises(_StopAfterCapture):
+        service.prepare(session.id, request)
+
+    assert len(captured) == 1
+    assert "GND" in captured[0].excluded_plane_nets
