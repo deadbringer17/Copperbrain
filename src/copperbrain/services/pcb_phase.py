@@ -34,6 +34,7 @@ from copperbrain.services.outputs import (
 )
 from copperbrain.services.pcb_design import PcbDesignService
 from copperbrain.services.pcb_grounding import PcbGroundingService
+from copperbrain.services.pcb_layout import PcbLayoutService
 from copperbrain.services.pcb_routing import PcbRoutingService
 from copperbrain.services.projects import ProjectService, aggregate_hash, hash_file
 
@@ -43,6 +44,8 @@ class _PreparedPcbPhase:
     change_set: PcbPhaseChangeSet
     workspace: Path
     snapshot: Path | None = None
+    #: Affected files that were absent from the live project when apply() ran.
+    created_files: tuple[Path, ...] = ()
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
@@ -97,6 +100,9 @@ class PcbPhaseService:
             affected_relative_files=tuple(
                 path.resolve().relative_to(root) for path in prepared.change_set.affected_files
             ),
+            created_relative_files=tuple(
+                path.resolve().relative_to(root) for path in prepared.created_files
+            ),
             change_set=prepared.change_set,
             snapshot=prepared.snapshot.resolve() if prepared.snapshot is not None else None,
         )
@@ -141,6 +147,7 @@ class PcbPhaseService:
             ),
             workspace=workspace,
             snapshot=record.snapshot.resolve() if record.snapshot is not None else None,
+            created_files=tuple(session.root / path for path in record.created_relative_files),
         )
         self._changes[change_set_id] = prepared
         return prepared
@@ -150,6 +157,20 @@ class PcbPhaseService:
             return self._changes[change_set_id]
         except KeyError:
             return self._load(change_set_id)
+
+    @staticmethod
+    def _restore(
+        project_root: Path,
+        snapshot: Path,
+        affected_files: tuple[Path, ...],
+        created_files: tuple[Path, ...],
+    ) -> None:
+        """Undo an apply: restore what existed before and delete what it created."""
+        for affected in affected_files:
+            if affected in created_files:
+                affected.unlink(missing_ok=True)
+            else:
+                _atomic_copy(snapshot / affected.relative_to(project_root), affected)
 
     @staticmethod
     def _new_errors(before: DrcReport, after: DrcReport) -> Counter[tuple[str | None, str]]:
@@ -184,6 +205,10 @@ class PcbPhaseService:
 
         workspace_projects = ProjectService()
         workspace_session = workspace_projects.open_project(workspace)
+        # open_project resolves its argument, so child change sets report paths under
+        # this root rather than under `workspace` verbatim. Keep it for the one
+        # translation back into live-project paths that the layout stage needs.
+        workspace_root = workspace_session.root
         design = PcbDesignService(
             workspace_projects,
             child_data,
@@ -199,6 +224,41 @@ class PcbPhaseService:
             routing_backend=self.routing_backend,
             publish_artifacts=False,
         )
+        layout = PcbLayoutService(
+            workspace_projects,
+            child_data,
+            publish_artifacts=False,
+            require_placement_score=False,
+        )
+
+        # Layout runs first: it is the only stage that can turn a freshly created,
+        # footprint-free board into something the later stages can operate on.
+        extra_affected: list[Path] = []
+        if request.layout is not None:
+            layout_change = layout.prepare(workspace_session.id, request.layout)
+            if layout_change.status is not ChangeStatus.VALIDATED:
+                raise CopperbrainError(
+                    ErrorCode.VALIDATION_FAILED,
+                    "Aggregate PCB layout did not validate",
+                    actionable_hint=(
+                        "Review validation_report.messages: every schematic footprint needs "
+                        "exactly one placement inside the outline."
+                    ),
+                    details={
+                        "change_set_id": layout_change.id,
+                        "messages": layout_change.validation_report.messages,
+                    },
+                )
+            layout.apply(layout_change.id, confirmed=True, editor_closed=True)
+            child_ids.append(layout_change.id)
+            semantic_diff.extend(layout_change.semantic_diff)
+            # These are workspace paths; prepare() translates them to live paths below.
+            extra_affected.extend(
+                workspace_file
+                for workspace_file in layout_change.affected_files
+                if workspace_file.suffix == ".kicad_dru"
+            )
+            workspace_session = workspace_projects.open_project(workspace)
 
         if request.placement_operations:
             placement_change = design.prepare(workspace_session.id, request.placement_operations)
@@ -312,12 +372,17 @@ class PcbPhaseService:
         )
         preview = publish_preview(workspace, session.root, identifier, phase="pcb")
         live_pcb = session.pcb_file
+        affected_files: tuple[Path, ...] = (live_pcb,)
+        for workspace_file in extra_affected:
+            live_file = session.root / workspace_file.relative_to(workspace_root)
+            if live_file not in affected_files:
+                affected_files = (*affected_files, live_file)
         change_set = PcbPhaseChangeSet(
             id=identifier,
             session_id=session.id,
             project_hash=aggregate_hash(current),
             request=request,
-            affected_files=(live_pcb,),
+            affected_files=affected_files,
             source_hashes=current,
             child_change_set_ids=tuple(child_ids),
             metrics_run_ids=tuple(metrics_run_ids),
@@ -426,21 +491,26 @@ class PcbPhaseService:
         snapshot_id = uuid.uuid4().hex
         snapshot = self.data_dir / "snapshots" / snapshot_id
         snapshot.mkdir(parents=True, exist_ok=False)
+        # A layout stage can introduce a file the live project never had. It has no
+        # snapshot entry, so record it now: rollback deletes it instead of restoring.
+        created = tuple(
+            affected for affected in change_set.affected_files if not affected.is_file()
+        )
         for affected in change_set.affected_files:
             relative = affected.relative_to(session.root)
             destination = snapshot / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(affected, destination)
+            if affected.is_file():
+                shutil.copy2(affected, destination)
         try:
             for affected in change_set.affected_files:
                 relative = affected.relative_to(session.root)
                 _atomic_copy(prepared.workspace / relative, affected)
         except Exception:
-            for affected in change_set.affected_files:
-                relative = affected.relative_to(session.root)
-                _atomic_copy(snapshot / relative, affected)
+            self._restore(session.root, snapshot, change_set.affected_files, created)
             raise
         prepared.snapshot = snapshot
+        prepared.created_files = created
         prepared.change_set = change_set.model_copy(
             update={"status": ChangeStatus.APPLIED, "snapshot_id": snapshot_id}
         )
@@ -465,9 +535,12 @@ class PcbPhaseService:
             editor_name="PCB Editor",
             pcb_only=True,
         )
-        for affected in prepared.change_set.affected_files:
-            relative = affected.relative_to(session.root)
-            _atomic_copy(prepared.snapshot / relative, affected)
+        self._restore(
+            session.root,
+            prepared.snapshot,
+            prepared.change_set.affected_files,
+            prepared.created_files,
+        )
         prepared.change_set = prepared.change_set.model_copy(
             update={"status": ChangeStatus.ROLLED_BACK}
         )

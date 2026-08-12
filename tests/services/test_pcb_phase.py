@@ -6,14 +6,23 @@ from typing import cast
 
 import pytest
 
+from copperbrain.adapters.kicad_detection import detect_kicad
+from copperbrain.adapters.project_scaffold import ProjectScaffoldAdapter
 from copperbrain.adapters.routing_backend import RoutingBackend
+from copperbrain.adapters.schematic_api import SchematicApiAdapter
 from copperbrain.errors import CopperbrainError
 from copperbrain.models import (
+    ChangeOperation,
     ChangeStatus,
     DrcReport,
     DrcViolation,
+    PcbLayoutPlan,
     PcbPhaseChangeSet,
     PcbPhaseRequest,
+    PlacementOperation,
+    ProjectCreationSpec,
+    ProjectSession,
+    RectangularBoardOutline,
     RoutingRequest,
     ValidationReport,
 )
@@ -26,6 +35,132 @@ from copperbrain.services.projects import ProjectService, aggregate_hash
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "kicad10_placement"
 PROJECT_METADATA = Path(__file__).parents[1] / "fixtures" / "kicad10_minimal" / "demo.kicad_pro"
 SCHEMATIC = Path(__file__).parents[1] / "fixtures" / "kicad10_minimal" / "demo.kicad_sch"
+
+
+class _StubRoutingBackend:
+    """Satisfies the constructor wiring; only refill_zones is ever reachable here."""
+
+    def refill_zones(self, pcb: Path) -> None:
+        pass
+
+
+@pytest.fixture
+def scaffolded_project_session(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> tuple[PcbPhaseService, ProjectSession]:
+    """A freshly created project: an empty board plus two footprinted resistors.
+
+    This is exactly the state ``prepare_project_creation`` leaves behind once the
+    schematic gate has accepted some components — no footprints and no Edge.Cuts on
+    the board — which is the only state the layout stage is allowed to run against.
+    """
+    destination = tmp_path / "bench"
+    _project, schematic, _pcb = ProjectScaffoldAdapter().create(
+        destination, ProjectCreationSpec(name="bench", copper_layers=2)
+    )
+    SchematicApiAdapter().apply(
+        schematic,
+        tuple(
+            ChangeOperation(
+                kind="add_component",
+                target=reference,
+                parameters={
+                    "lib_id": "Device:R",
+                    "value": "10k",
+                    "x": x_mm,
+                    "y": 50.0,
+                    "footprint": "Resistor_SMD:R_0603_1608Metric",
+                },
+            )
+            for reference, x_mm in (("R1", 50.0), ("R2", 70.0))
+        ),
+    )
+    projects = ProjectService()
+    session = projects.open_project(destination)
+    service = PcbPhaseService(
+        projects, tmp_path / "private", cast(RoutingBackend, _StubRoutingBackend())
+    )
+    return service, session
+
+
+@pytest.mark.skipif(detect_kicad().selected_cli is None, reason="KiCad CLI is not installed")
+def test_layout_stage_populates_an_empty_board(
+    scaffolded_project_session: tuple[PcbPhaseService, ProjectSession],
+) -> None:
+    """The PCB gate must be reachable from a freshly created project.
+
+    Without the layout stage every other stage is a dead end: placement iterates an
+    empty footprint list and grounding refuses a board with no closed Edge.Cuts.
+    """
+    service, session = scaffolded_project_session
+    request = PcbPhaseRequest(
+        layout=PcbLayoutPlan(
+            outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+            placements=(
+                PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),
+                PlacementOperation(reference="R2", x_mm=110.0, y_mm=100.0),
+            ),
+        ),
+        require_board_complete=False,
+    )
+
+    change_set = service.prepare(session.id, request)
+
+    assert "initialize rectangular PCB" in " ".join(change_set.semantic_diff)
+    assert change_set.status is ChangeStatus.VALIDATED
+    assert change_set.affected_files == (session.pcb_file,)
+    assert len(change_set.child_change_set_ids) == 1
+
+    assert session.pcb_file is not None
+    board = service.adapter.summary(
+        service._get(change_set.id).workspace / session.pcb_file.relative_to(session.root),
+        session.id,
+    )
+    assert sorted(item.reference for item in board.footprints) == ["R1", "R2"]
+
+
+@pytest.mark.skipif(detect_kicad().selected_cli is None, reason="KiCad CLI is not installed")
+def test_layout_stage_reports_the_live_rule_file_it_migrated(
+    scaffolded_project_session: tuple[PcbPhaseService, ProjectSession],
+) -> None:
+    """A migrated .kicad_dru must land in affected_files as a LIVE path, not a workspace one.
+
+    The layout stage reports paths inside the aggregate's private workspace; mixing the
+    two path spaces would make apply() copy over the wrong file or crash on relative_to.
+    """
+    service, session = scaffolded_project_session
+    rules = session.root / "bench.kicad_dru"
+    rules.write_text(
+        """(version 1)
+# BEGIN COPPERBRAIN MANAGED RULES
+(rule "Copperbrain_HV"
+  (condition "A.hasNetclass('HV')")
+  (constraint clearance (min 0.6mm))
+)
+# END COPPERBRAIN MANAGED RULES
+""",
+        encoding="utf-8",
+    )
+    original_rules = rules.read_bytes()
+    # The rule file has to be part of the session's hashes or prepare() reports a conflict.
+    session = service.projects.open_project(session.root)
+    request = PcbPhaseRequest(
+        layout=PcbLayoutPlan(
+            outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+            placements=(
+                PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),
+                PlacementOperation(reference="R2", x_mm=110.0, y_mm=100.0),
+            ),
+        ),
+        require_board_complete=False,
+    )
+
+    change_set = service.prepare(session.id, request)
+
+    assert change_set.affected_files == (session.pcb_file, rules)
+    assert "managed pair rules" in " ".join(change_set.semantic_diff)
+    # prepare() is non-destructive: the live rule file is only touched by apply().
+    assert rules.read_bytes() == original_rules
 
 
 def test_aggregate_pcb_acceptance_is_atomic_persistent_and_reversible(
@@ -88,6 +223,78 @@ def test_aggregate_pcb_acceptance_is_atomic_persistent_and_reversible(
     rolled_back = restarted.rollback(identifier, confirmed=True, editor_closed=True)
     assert rolled_back.status is ChangeStatus.ROLLED_BACK
     assert session.pcb_file.read_bytes() == original
+
+
+def test_rollback_deletes_files_the_change_created_and_restores_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The layout stage can add a file the live project never had (a .kicad_dru).
+
+    Snapshotting must tolerate its absence, and rollback must delete it rather than
+    look for it in a snapshot that never contained it — otherwise a rolled-back
+    project keeps a file the user never accepted.
+    """
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+    original = session.pcb_file.read_bytes()
+
+    rules = project_root / "placement.kicad_dru"
+    assert not rules.exists()
+
+    data_dir = tmp_path / "private"
+    identifier = uuid.uuid4().hex
+    workspace = data_dir / "workspaces" / identifier
+    shutil.copytree(project_root, workspace)
+    workspace_pcb = workspace / session.pcb_file.relative_to(session.root)
+    workspace_pcb.write_bytes(original + b"\n")
+    (workspace / "placement.kicad_dru").write_text("(version 1)\n", encoding="utf-8")
+
+    backend = cast(RoutingBackend, object())
+    service = PcbPhaseService(projects, data_dir, backend)
+    change_set = PcbPhaseChangeSet(
+        id=identifier,
+        session_id=session.id,
+        project_hash=aggregate_hash(session.hashes),
+        request=PcbPhaseRequest(
+            layout=PcbLayoutPlan(
+                outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+                placements=(PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),),
+            ),
+            require_board_complete=False,
+        ),
+        affected_files=(session.pcb_file, rules),
+        source_hashes=session.hashes,
+        child_change_set_ids=(uuid.uuid4().hex,),
+        semantic_diff=("initialize rectangular PCB 60 x 40 mm",),
+        risks=("Engineering review remains required",),
+        validation_report=ValidationReport(valid=True),
+        drc=DrcReport(available=True),
+        routing_analysis=service.adapter.analyze_routing(session.pcb_file, session.id),
+        preview_directory=project_root / "copperbrain-output" / "previews" / "pcb",
+        status=ChangeStatus.VALIDATED,
+    )
+    prepared = _PreparedPcbPhase(change_set=change_set, workspace=workspace)
+    service._changes[identifier] = prepared
+    service._persist(prepared, project_root)
+    publish_preview(workspace, project_root, identifier, phase="pcb")
+
+    monkeypatch.setattr(service, "validate", lambda _identifier: ValidationReport(valid=True))
+    service.apply(identifier, confirmed=True, editor_closed=True)
+    assert session.pcb_file.read_bytes() == original + b"\n"
+    assert rules.read_text(encoding="utf-8") == "(version 1)\n"
+
+    # Rolling back from a cold service proves created_files survived _persist/_load.
+    restarted = PcbPhaseService(ProjectService(), data_dir, backend)
+    rolled_back = restarted.rollback(identifier, confirmed=True, editor_closed=True)
+
+    assert rolled_back.status is ChangeStatus.ROLLED_BACK
+    assert session.pcb_file.read_bytes() == original
+    assert not rules.exists()
 
 
 def test_validate_promotes_a_recovered_change_set(
@@ -327,12 +534,7 @@ def test_prepare_excludes_existing_zone_nets_when_grounding_is_skipped(
 
     data_dir = tmp_path / "private"
 
-    class _StubRoutingBackend:
-        """Only refill_zones is touched before the monkeypatched propose() short-circuits."""
-
-        def refill_zones(self, pcb: Path) -> None:
-            pass
-
+    # Only refill_zones is touched before the monkeypatched propose() short-circuits.
     backend = cast(RoutingBackend, _StubRoutingBackend())
     service = PcbPhaseService(projects, data_dir, backend)
 

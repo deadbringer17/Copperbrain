@@ -1629,6 +1629,9 @@ class PcbPhaseChangeRecord(FrozenModel):
     project_root: Path
     workspace: Path
     affected_relative_files: tuple[Path, ...]
+    #: The subset of affected files the apply created; rollback deletes rather than
+    #: restores these, because no snapshot of them exists.
+    created_relative_files: tuple[Path, ...] = ()
     change_set: PcbPhaseChangeSet
     snapshot: Path | None = None
 
