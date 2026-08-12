@@ -132,8 +132,9 @@ _Parameters = ParamSpec("_Parameters")
 _Result = TypeVar("_Result")
 
 #: KiCad CLI runs, routing backends, and catalog downloads block for minutes. They are executed on
-#: a worker thread so the stdio loop keeps answering pings and cancellations, and serialized
-#: through one token so shared sessions and change-set workspaces keep their current semantics.
+#: a worker thread so the stdio loop keeps answering pings, and serialized through one token so
+#: shared sessions and change-set workspaces keep their current semantics. A running handler is
+#: not cancellable: the thread holds the token until the underlying subprocess returns.
 _HANDLER_LIMITER = anyio.CapacityLimiter(1)
 
 Quantity = Annotated[int, Field(ge=1, description="Board or component quantity")]

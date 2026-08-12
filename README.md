@@ -106,10 +106,13 @@ assets. The server advertises the gated workflow in its `initialize` instruction
 Refusals keep their structure end to end: the stable error code, message, actionable hint, and
 details all reach the client, so failures never have to be recovered from log text.
 
-Handlers are dispatched onto a worker thread and serialized through a single token. KiCad CLI runs,
-routing candidates, and catalog downloads therefore never block the stdio loop — the server keeps
-answering pings and cancellations for the whole run — while shared sessions and change-set
-workspaces are still touched by one operation at a time.
+Handlers are dispatched onto a worker thread and serialized through a single token, so shared
+sessions and change-set workspaces are touched by one operation at a time. The stdio loop keeps
+answering pings for the whole run. Note that a long KiCad CLI run, routing candidate, or catalog
+download cannot be interrupted once started: the worker thread runs to completion, holds the
+token, and a cancellation is only observed after it finishes. Size routing batches accordingly —
+`COPPERBRAIN_ROUTING_TIMEOUT_SECONDS` (default 900) bounds a single run. `get_project_creation_status`
+is the one tool that bypasses the token, so an in-flight project creation stays observable.
 
 ## Three acceptance gates
 
