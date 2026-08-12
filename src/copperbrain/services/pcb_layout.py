@@ -67,9 +67,18 @@ def _atomic_copy(source: Path, destination: Path) -> None:
 class PcbLayoutService:
     """Prepare a complete unrouted PCB skeleton without GUI automation."""
 
-    def __init__(self, projects: ProjectService, data_dir: Path) -> None:
+    def __init__(
+        self,
+        projects: ProjectService,
+        data_dir: Path,
+        *,
+        publish_artifacts: bool = True,
+        require_placement_score: bool = True,
+    ) -> None:
         self.projects = projects
         self.data_dir = data_dir
+        self.publish_artifacts = publish_artifacts
+        self.require_placement_score = require_placement_score
         self.layout_adapter = PcbLayoutAdapter()
         self.pcb_adapter = PcbFileAdapter()
         self.schematic_adapter = SchematicApiAdapter()
@@ -196,8 +205,9 @@ class PcbLayoutService:
             "erc_no_new_errors": not erc_new,
             "drc_available": drc_after.available and drc_after.error is None,
             "drc_no_new_errors": not drc_new,
-            "placement_score_100": analysis.score == 100,
         }
+        if self.require_placement_score:
+            checks["placement_score_100"] = analysis.score == 100
         return (
             ValidationReport(valid=all(checks.values()), checks=checks, messages=tuple(messages)),
             erc_after,
@@ -245,8 +255,12 @@ class PcbLayoutService:
         upgrade_pcb(cli, pcb)
         validation, erc, drc, analysis = self._validate_workspace(session, schematic, pcb)
         pdf = export_pcb_pdf(cli, pcb, workspace / "Copperbrain-PCB-layout-preview.pdf")
-        preview_directory = publish_preview(workspace, session.root, identifier)
-        preview_pdf = preview_directory / pdf.relative_to(workspace)
+        if self.publish_artifacts:
+            preview_directory = publish_preview(workspace, session.root, identifier)
+            preview_pdf: Path | None = preview_directory / pdf.relative_to(workspace)
+        else:
+            preview_directory = workspace
+            preview_pdf = None
         affected: tuple[Path, ...] = (session.pcb_file,)
         if plan.footprint_overrides:
             affected = (session.schematic_files[0], session.pcb_file)
