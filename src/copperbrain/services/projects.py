@@ -56,6 +56,17 @@ def aggregate_hash(hashes: dict[str, str]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _select_primary(candidates: tuple[Path, ...], preferred_stem: str) -> Path:
+    """Prefer the candidate whose stem matches the project; else the alphabetically-first one.
+
+    `candidates` must already be sorted; the fallback preserves prior behaviour exactly.
+    """
+    for candidate in candidates:
+        if candidate.stem == preferred_stem:
+            return candidate
+    return candidates[0]
+
+
 def _project_version(project_file: Path) -> str | None:
     try:
         payload = json.loads(project_file.read_text(encoding="utf-8-sig"))
@@ -124,14 +135,36 @@ class ProjectService:
         custom_rules = tuple(sorted(root.glob("*.kicad_dru")))
         affected = (project_file, *schematics, *pcb_candidates, *custom_rules)
         hashes = {str(item.relative_to(root)): hash_file(item) for item in affected}
+
+        warnings: list[str] = []
+        root_schematic = _select_primary(schematics, project_file.stem)
+        if len(schematics) > 1 and root_schematic.stem != project_file.stem:
+            others = ", ".join(item.name for item in schematics if item != root_schematic)
+            warnings.append(
+                f"Multiple schematic sheets were found and none matches the project name "
+                f"'{project_file.stem}'; using '{root_schematic.name}' as the root sheet "
+                f"(alphabetically first). Other sheets: {others}."
+            )
+        pcb_file = (
+            _select_primary(tuple(pcb_candidates), project_file.stem) if pcb_candidates else None
+        )
+        if len(pcb_candidates) > 1:
+            assert pcb_file is not None
+            others = ", ".join(item.name for item in pcb_candidates if item != pcb_file)
+            warnings.append(
+                f"Multiple PCB files were found; using '{pcb_file.name}'. Ignored: {others}."
+            )
+
         session = ProjectSession(
             id=uuid.uuid4().hex,
             root=root,
             project_file=project_file,
             schematic_files=schematics,
-            pcb_file=pcb_candidates[0] if pcb_candidates else None,
+            root_schematic=root_schematic,
+            pcb_file=pcb_file,
             hashes=hashes,
             kicad_version=_project_version(project_file),
+            warnings=tuple(warnings),
         )
         self._sessions[session.id] = session
         self._store(session)
@@ -173,7 +206,7 @@ class ProjectService:
         try:
             components, nets = export_netlist(
                 detection.selected_cli,
-                session.schematic_files[0],
+                session.root_schematic,
             )
         except RuntimeError as exc:
             raise CopperbrainError(
@@ -196,6 +229,7 @@ class ProjectService:
             components=components,
             nets=nets,
             power_symbols=powers,
+            warnings=session.warnings,
         )
 
     def trace_net(self, session_id: str, net_name: str) -> Net:
@@ -235,7 +269,7 @@ class ProjectService:
     def run_erc(self, session_id: str) -> ErcReport:
         """Run ERC against the primary schematic without writing into the project."""
         session = self.get_session(session_id)
-        return run_erc(detect_kicad().selected_cli, session.schematic_files[0])
+        return run_erc(detect_kicad().selected_cli, session.root_schematic)
 
     def run_drc(self, session_id: str) -> DrcReport:
         """Run PCB DRC without modifying the board or project."""

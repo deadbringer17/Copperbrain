@@ -188,7 +188,7 @@ class ChangeService:
     ) -> tuple[ValidationReport, SchematicReadabilityReport]:
         parser_report = self.adapter.validate(temporary_schematic)
         readability = self.readability_analyzer(temporary_schematic)
-        before = self.erc_runner(session.schematic_files[0])
+        before = self.erc_runner(session.root_schematic)
         after = self.erc_runner(temporary_schematic)
 
         def blocking(violation: object) -> bool:
@@ -266,7 +266,7 @@ class ChangeService:
             workspace,
             ignore=PROJECT_COPY_IGNORE,
         )
-        relative_schematic = session.schematic_files[0].relative_to(session.root)
+        relative_schematic = session.root_schematic.relative_to(session.root)
         temporary_schematic = workspace / relative_schematic
         self.adapter.apply(temporary_schematic, operations)
         readability_required = any(
@@ -293,7 +293,7 @@ class ChangeService:
             session_id=session.id,
             project_hash=aggregate_hash(current),
             operations=operations,
-            affected_files=(session.schematic_files[0],),
+            affected_files=(session.root_schematic,),
             source_hashes=current,
             semantic_diff=semantic_diff,
             risks=risks,
@@ -311,7 +311,7 @@ class ChangeService:
         """Revalidate the prepared temporary schematic, never the live project."""
         prepared = self._get(change_set_id)
         session = self.projects.get_session(prepared.change_set.session_id)
-        relative = session.schematic_files[0].relative_to(session.root)
+        relative = session.root_schematic.relative_to(session.root)
         validation, readability = self._validate_workspace(
             session,
             prepared.workspace / relative,

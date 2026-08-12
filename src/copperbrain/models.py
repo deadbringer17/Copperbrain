@@ -70,10 +70,12 @@ class ProjectSession(FrozenModel):
     root: Path
     project_file: Path
     schematic_files: tuple[Path, ...]
+    root_schematic: Path
     pcb_file: Path | None = None
     hashes: dict[str, str]
     kicad_version: str | None = None
     opened_at: datetime = Field(default_factory=utc_now)
+    warnings: tuple[str, ...] = ()
 
 
 class Component(FrozenModel):
