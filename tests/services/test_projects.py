@@ -72,18 +72,20 @@ def test_open_project_falls_back_to_alphabetical_sheet_when_no_stem_matches(
 
 
 def test_open_project_warns_and_picks_matching_board_with_two_pcbs(tmp_path: Path) -> None:
+    # "alt" sorts before "demo" alphabetically, so this only passes if selection
+    # genuinely prefers the stem match over plain pcb_candidates[0].
     project = tmp_path / "demo.kicad_pro"
     project.write_text(json.dumps({"meta": {"version": 1}}), encoding="utf-8")
     (tmp_path / "demo.kicad_sch").write_text("fixture", encoding="utf-8")
     (tmp_path / "demo.kicad_pcb").write_text("fixture", encoding="utf-8")
-    (tmp_path / "spare.kicad_pcb").write_text("fixture", encoding="utf-8")
+    (tmp_path / "alt.kicad_pcb").write_text("fixture", encoding="utf-8")
 
     session = projects.ProjectService().open_project(project)
 
     assert session.pcb_file is not None
     assert session.pcb_file.name == "demo.kicad_pcb"
     assert any(
-        "demo.kicad_pcb" in warning and "spare.kicad_pcb" in warning
+        "demo.kicad_pcb" in warning and "alt.kicad_pcb" in warning
         for warning in session.warnings
     )
 

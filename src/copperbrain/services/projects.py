@@ -151,8 +151,14 @@ class ProjectService:
         if len(pcb_candidates) > 1:
             assert pcb_file is not None
             others = ", ".join(item.name for item in pcb_candidates if item != pcb_file)
+            reason = (
+                f"its name matches the project name '{project_file.stem}'"
+                if pcb_file.stem == project_file.stem
+                else "it is alphabetically first and none matches the project name"
+            )
             warnings.append(
-                f"Multiple PCB files were found; using '{pcb_file.name}'. Ignored: {others}."
+                f"Multiple PCB files were found; using '{pcb_file.name}' because {reason}. "
+                f"Ignored: {others}."
             )
 
         session = ProjectSession(
