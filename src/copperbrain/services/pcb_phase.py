@@ -1,4 +1,4 @@
-"""Aggregate placement, grounding, and routing behind one PCB acceptance gate."""
+"""Aggregate layout, placement, grounding, and routing behind one PCB acceptance gate."""
 
 from __future__ import annotations
 
@@ -44,6 +44,8 @@ class _PreparedPcbPhase:
     change_set: PcbPhaseChangeSet
     workspace: Path
     snapshot: Path | None = None
+    #: Files proven absent at prepare time. ``None`` preserves legacy-record behavior.
+    expected_absent_files: tuple[Path, ...] | None = None
     #: Affected files that were absent from the live project when apply() ran.
     created_files: tuple[Path, ...] = ()
 
@@ -77,6 +79,29 @@ def _atomic_copy(source: Path, destination: Path) -> None:
             os.unlink(temporary)
 
 
+def _atomic_create(source: Path, destination: Path) -> None:
+    """Publish a complete file atomically, refusing to replace an existing path."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(descriptor)
+    linked = False
+    try:
+        shutil.copy2(source, temporary)
+        # A same-directory hard link atomically exposes the fully written file and fails
+        # if another process created the destination after our absence check.
+        os.link(temporary, destination)
+        linked = True
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            # Once linked, the complete destination is already committed. A failure to remove
+            # only the private temporary name must not make the caller roll back that file as if
+            # publication had failed.
+            if not linked:
+                raise
+
+
 class PcbPhaseService:
     """Compose all post-rule PCB mutations and expose one final atomic apply."""
 
@@ -103,9 +128,17 @@ class PcbPhaseService:
 
     @staticmethod
     def _current_hashes(session: ProjectSession) -> dict[str, str]:
+        relative_paths = set(session.hashes)
+        # Detect source files created after open_project as well as edits/deletions of the
+        # original set. In particular, a newly introduced design-rules file must make a
+        # prepared layout stale instead of being silently adopted as an apply target.
+        for pattern in ("*.kicad_pro", "*.pro", "*.kicad_sch", "*.kicad_pcb", "*.kicad_dru"):
+            relative_paths.update(
+                str(path.relative_to(session.root)) for path in session.root.glob(pattern)
+            )
         return {
             relative: hash_file(session.root / relative)
-            for relative in session.hashes
+            for relative in sorted(relative_paths)
             if (session.root / relative).is_file()
         }
 
@@ -116,6 +149,11 @@ class PcbPhaseService:
             workspace=prepared.workspace.resolve(),
             affected_relative_files=tuple(
                 path.resolve().relative_to(root) for path in prepared.change_set.affected_files
+            ),
+            expected_absent_relative_files=(
+                tuple(path.resolve().relative_to(root) for path in prepared.expected_absent_files)
+                if prepared.expected_absent_files is not None
+                else None
             ),
             created_relative_files=tuple(
                 path.resolve().relative_to(root) for path in prepared.created_files
@@ -164,6 +202,11 @@ class PcbPhaseService:
             ),
             workspace=workspace,
             snapshot=record.snapshot.resolve() if record.snapshot is not None else None,
+            expected_absent_files=(
+                tuple(session.root / path for path in record.expected_absent_relative_files)
+                if record.expected_absent_relative_files is not None
+                else None
+            ),
             created_files=tuple(session.root / path for path in record.created_relative_files),
         )
         self._changes[change_set_id] = prepared
@@ -422,7 +465,8 @@ class PcbPhaseService:
             metrics_run_ids=tuple(metrics_run_ids),
             semantic_diff=tuple(semantic_diff),
             risks=(
-                "One approval applies placement, grounding, and every reviewed routing batch",
+                "One approval applies every supplied layout, placement, grounding, and "
+                "routing stage",
                 "A clean DRC does not certify SI, PI, EMC, thermal, impedance, or DFM behavior",
                 "KiCad must be saved and closed before the aggregate apply",
             ),
@@ -433,7 +477,16 @@ class PcbPhaseService:
             preview_pdf=preview / pdf.relative_to(workspace),
             status=ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED,
         )
-        prepared = _PreparedPcbPhase(change_set=change_set, workspace=workspace)
+        expected_absent_files = tuple(
+            affected
+            for affected in affected_files
+            if str(affected.relative_to(session.root)) not in current
+        )
+        prepared = _PreparedPcbPhase(
+            change_set=change_set,
+            workspace=workspace,
+            expected_absent_files=expected_absent_files,
+        )
         self._changes[identifier] = prepared
         self._persist(prepared, session.root)
         return change_set
@@ -485,9 +538,7 @@ class PcbPhaseService:
         if prepared.change_set.status in {ChangeStatus.PREPARED, ChangeStatus.VALIDATED}:
             prepared.change_set = prepared.change_set.model_copy(
                 update={
-                    "status": (
-                        ChangeStatus.VALIDATED if report.valid else ChangeStatus.PREPARED
-                    ),
+                    "status": (ChangeStatus.VALIDATED if report.valid else ChangeStatus.PREPARED),
                     "validation_report": report,
                 }
             )
@@ -519,6 +570,26 @@ class PcbPhaseService:
             prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
             self._persist(prepared, session.root)
             raise CopperbrainError(ErrorCode.CONFLICT, "PCB phase change set is stale")
+        if prepared.expected_absent_files is not None:
+            unexpectedly_present = tuple(
+                path for path in prepared.expected_absent_files if not _is_absent(path)
+            )
+            if unexpectedly_present:
+                prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
+                self._persist(prepared, session.root)
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "PCB phase change set is stale because a new target file now exists",
+                    actionable_hint=(
+                        "Open the project again and prepare a new PCB acceptance so the existing "
+                        "file is included in the reviewed baseline."
+                    ),
+                    details={
+                        "files": tuple(
+                            str(path.relative_to(session.root)) for path in unexpectedly_present
+                        )
+                    },
+                )
         validation = self.validate(change_set_id)
         if not validation.valid:
             raise CopperbrainError(ErrorCode.VALIDATION_FAILED, "PCB phase revalidation failed")
@@ -527,7 +598,11 @@ class PcbPhaseService:
         snapshot.mkdir(parents=True, exist_ok=False)
         # A layout stage can introduce a file the live project never had. It has no
         # snapshot entry, so record it now: rollback deletes it instead of restoring.
-        created = tuple(affected for affected in change_set.affected_files if _is_absent(affected))
+        created = (
+            prepared.expected_absent_files
+            if prepared.expected_absent_files is not None
+            else tuple(affected for affected in change_set.affected_files if _is_absent(affected))
+        )
         for affected in change_set.affected_files:
             relative = affected.relative_to(session.root)
             destination = snapshot / relative
@@ -536,12 +611,42 @@ class PcbPhaseService:
             # delete-on-rollback set must never disagree about a single file.
             if affected not in created:
                 shutil.copy2(affected, destination)
+        written_created: list[Path] = []
+        active_affected: Path | None = None
         try:
             for affected in change_set.affected_files:
+                active_affected = affected
                 relative = affected.relative_to(session.root)
-                _atomic_copy(prepared.workspace / relative, affected)
-        except Exception:
-            self._restore(session.root, snapshot, change_set.affected_files, created)
+                if affected in created:
+                    _atomic_create(prepared.workspace / relative, affected)
+                    written_created.append(affected)
+                else:
+                    _atomic_copy(prepared.workspace / relative, affected)
+        except Exception as exc:
+            restore_targets = tuple(
+                affected
+                for affected in change_set.affected_files
+                if affected not in created or affected in written_created
+            )
+            self._restore(session.root, snapshot, restore_targets, tuple(written_created))
+            if isinstance(exc, FileExistsError):
+                prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
+                self._persist(prepared, session.root)
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "PCB phase change set became stale while creating a new target file",
+                    actionable_hint=(
+                        "Open the project again and prepare a new PCB acceptance so the existing "
+                        "file is included in the reviewed baseline."
+                    ),
+                    details={
+                        "file": (
+                            str(active_affected.relative_to(session.root))
+                            if active_affected is not None
+                            else None
+                        )
+                    },
+                ) from exc
             raise
         prepared.snapshot = snapshot
         prepared.created_files = created

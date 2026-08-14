@@ -120,8 +120,9 @@ The public MCP exposes exactly three tools that accept a validated mutation:
 
 1. `accept_schematic` for the project scaffold or schematic change set.
 2. `accept_design_rules` for reviewed widths, clearances, vias, netclasses, and assignments.
-3. `accept_pcb` for one aggregate placement, grounding, and routing change set prepared with
-   `prepare_pcb_acceptance` and rechecked with `validate_pcb_acceptance`.
+3. `accept_pcb` for one aggregate change set composed from optional layout, placement, grounding,
+   and routing stages, prepared with `prepare_pcb_acceptance` and rechecked with
+   `validate_pcb_acceptance`.
 
 Granular PCB prepare/preview/validate/apply/rollback functions are internal and are not MCP tools.
 They modify only the private aggregate workspace. `rollback_accepted_phase` is an explicit recovery
@@ -148,6 +149,9 @@ open a project read-only and hash its sources. `get_project_summary` returns she
 electrical nets, and power symbols; `analyze_schematic` returns deterministic, evidence-backed
 observations; `trace_net` returns every pin KiCad assigns to one exact net name. `run_erc` and
 `run_drc` run KiCad's checks and normalize violations without touching project files.
+Opened sessions are persisted in Copperbrain's private data directory and can be recovered after
+an MCP restart; reopening the project remains necessary if the persisted record is unavailable or
+the source project has changed.
 
 ## Schematic changes via MCP
 

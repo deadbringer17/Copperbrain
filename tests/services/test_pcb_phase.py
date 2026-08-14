@@ -303,6 +303,149 @@ def test_rollback_deletes_files_the_change_created_and_restores_the_rest(
     assert not rules.exists()
 
 
+def test_apply_refuses_a_file_expected_to_remain_absent_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file created after preview is stale input, not permission to overwrite it."""
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+    original = session.pcb_file.read_bytes()
+
+    rules = project_root / "placement.kicad_dru"
+    data_dir = tmp_path / "private"
+    identifier = uuid.uuid4().hex
+    workspace = data_dir / "workspaces" / identifier
+    shutil.copytree(project_root, workspace)
+    (workspace / "placement.kicad_dru").write_text("prepared rules\n", encoding="utf-8")
+
+    backend = cast(RoutingBackend, object())
+    service = PcbPhaseService(projects, data_dir, backend)
+    change_set = PcbPhaseChangeSet(
+        id=identifier,
+        session_id=session.id,
+        project_hash=aggregate_hash(session.hashes),
+        request=PcbPhaseRequest(
+            layout=PcbLayoutPlan(
+                outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+                placements=(PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),),
+            ),
+            require_board_complete=False,
+        ),
+        affected_files=(session.pcb_file, rules),
+        source_hashes=session.hashes,
+        child_change_set_ids=(uuid.uuid4().hex,),
+        semantic_diff=("initialize rectangular PCB 60 x 40 mm",),
+        risks=("Engineering review remains required",),
+        validation_report=ValidationReport(valid=True),
+        drc=DrcReport(available=True),
+        routing_analysis=service.adapter.analyze_routing(session.pcb_file, session.id),
+        preview_directory=project_root / "copperbrain-output" / "previews" / "pcb",
+        status=ChangeStatus.VALIDATED,
+    )
+    prepared = _PreparedPcbPhase(
+        change_set=change_set,
+        workspace=workspace,
+        expected_absent_files=(rules,),
+    )
+    service._changes[identifier] = prepared
+    service._persist(prepared, project_root)
+    publish_preview(workspace, project_root, identifier, phase="pcb")
+
+    restarted = PcbPhaseService(ProjectService(), data_dir, backend)
+    # Load the persisted precondition first. The real race is a file created while this
+    # recovered session remains active; a fresh open after creation also catches it in hashes.
+    assert restarted._get(identifier).expected_absent_files == (rules,)
+    rules.write_text("user rules\n", encoding="utf-8")
+    monkeypatch.setattr(restarted, "validate", lambda _identifier: ValidationReport(valid=True))
+
+    with pytest.raises(CopperbrainError, match="change set is stale") as caught:
+        restarted.apply(identifier, confirmed=True, editor_closed=True)
+
+    assert caught.value.error.code is ErrorCode.CONFLICT
+    assert restarted._get(identifier).change_set.status is ChangeStatus.STALE
+    assert rules.read_text(encoding="utf-8") == "user rules\n"
+    assert session.pcb_file.read_bytes() == original
+
+
+def test_atomic_create_race_preserves_the_external_file_and_unwinds_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The no-clobber publication also closes the race after the stale check."""
+    project_root = tmp_path / "live"
+    shutil.copytree(FIXTURE, project_root)
+    shutil.copy2(PROJECT_METADATA, project_root / "placement.kicad_pro")
+    shutil.copy2(SCHEMATIC, project_root / "placement.kicad_sch")
+    projects = ProjectService()
+    session = projects.open_project(project_root)
+    assert session.pcb_file is not None
+    original = session.pcb_file.read_bytes()
+
+    rules = project_root / "placement.kicad_dru"
+    data_dir = tmp_path / "private"
+    identifier = uuid.uuid4().hex
+    workspace = data_dir / "workspaces" / identifier
+    shutil.copytree(project_root, workspace)
+    workspace_pcb = workspace / session.pcb_file.relative_to(session.root)
+    workspace_pcb.write_bytes(original + b"\n")
+    (workspace / "placement.kicad_dru").write_text("prepared rules\n", encoding="utf-8")
+
+    backend = cast(RoutingBackend, object())
+    service = PcbPhaseService(projects, data_dir, backend)
+    change_set = PcbPhaseChangeSet(
+        id=identifier,
+        session_id=session.id,
+        project_hash=aggregate_hash(session.hashes),
+        request=PcbPhaseRequest(
+            layout=PcbLayoutPlan(
+                outline=RectangularBoardOutline(width_mm=60.0, height_mm=40.0),
+                placements=(PlacementOperation(reference="R1", x_mm=100.0, y_mm=100.0),),
+            ),
+            require_board_complete=False,
+        ),
+        affected_files=(session.pcb_file, rules),
+        source_hashes=session.hashes,
+        child_change_set_ids=(uuid.uuid4().hex,),
+        semantic_diff=("initialize rectangular PCB 60 x 40 mm",),
+        risks=("Engineering review remains required",),
+        validation_report=ValidationReport(valid=True),
+        drc=DrcReport(available=True),
+        routing_analysis=service.adapter.analyze_routing(session.pcb_file, session.id),
+        preview_directory=project_root / "copperbrain-output" / "previews" / "pcb",
+        status=ChangeStatus.VALIDATED,
+    )
+    prepared = _PreparedPcbPhase(
+        change_set=change_set,
+        workspace=workspace,
+        expected_absent_files=(rules,),
+    )
+    service._changes[identifier] = prepared
+    service._persist(prepared, project_root)
+    publish_preview(workspace, project_root, identifier, phase="pcb")
+    monkeypatch.setattr(service, "validate", lambda _identifier: ValidationReport(valid=True))
+
+    real_link = pcb_phase.os.link
+
+    def racing_link(source: str | Path, destination: str | Path) -> None:
+        Path(destination).write_text("external rules\n", encoding="utf-8")
+        real_link(source, destination)
+
+    monkeypatch.setattr(pcb_phase.os, "link", racing_link)
+
+    with pytest.raises(CopperbrainError, match="became stale") as caught:
+        service.apply(identifier, confirmed=True, editor_closed=True)
+
+    assert caught.value.error.code is ErrorCode.CONFLICT
+    assert caught.value.error.details["file"] == "placement.kicad_dru"
+    assert rules.read_text(encoding="utf-8") == "external rules\n"
+    assert session.pcb_file.read_bytes() == original
+    assert service._get(identifier).change_set.status is ChangeStatus.STALE
+
+
 def test_layout_stage_refuses_a_file_the_pcb_gate_cannot_carry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -459,15 +602,12 @@ def test_apply_unwinds_a_partial_copy_and_leaves_no_created_file_behind(
 
     real_atomic_copy = pcb_phase._atomic_copy
 
-    def failing_copy(source: Path, destination: Path) -> None:
+    def failing_create(source: Path, destination: Path) -> None:
         if destination == rules:
-            # A copy that got far enough to put the new file in place and then
-            # failed. The created file must not survive the unwind.
-            destination.write_text("half written", encoding="utf-8")
             raise OSError("simulated copy failure")
         real_atomic_copy(source, destination)
 
-    monkeypatch.setattr(pcb_phase, "_atomic_copy", failing_copy)
+    monkeypatch.setattr(pcb_phase, "_atomic_create", failing_create)
 
     with pytest.raises(OSError, match="simulated copy failure"):
         service.apply(identifier, confirmed=True, editor_closed=True)
@@ -723,9 +863,7 @@ def test_prepare_excludes_existing_zone_nets_when_grounding_is_skipped(
     class _StopAfterCapture(Exception):
         pass
 
-    def fake_propose(
-        self: PcbRoutingService, session_id: str, request: RoutingRequest
-    ) -> object:
+    def fake_propose(self: PcbRoutingService, session_id: str, request: RoutingRequest) -> object:
         captured.append(request)
         raise _StopAfterCapture
 

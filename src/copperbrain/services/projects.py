@@ -194,8 +194,8 @@ class ProjectService:
             ErrorCode.NOT_FOUND,
             "Project session was not found",
             actionable_hint=(
-                "Session identifiers do not survive an MCP restart. Call open_project on the "
-                "project directory again and use the session_id it returns."
+                "The persisted session is missing, unreadable, or incompatible. Call open_project "
+                "on the project directory again and use the new session_id it returns."
             ),
             details={"session_id": session_id},
         )

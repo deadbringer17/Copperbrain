@@ -420,7 +420,7 @@ def accept_pcb(
     confirmed: bool,
     editor_closed: bool,
 ) -> dict[str, object]:
-    """Third and final acceptance atomically applies placement, grounding, and routing.
+    """Third and final acceptance atomically applies the reviewed aggregate PCB stages.
 
     Requires explicit user consent and a saved, closed KiCad PCB editor. A restorable snapshot is
     kept for rollback_accepted_phase.

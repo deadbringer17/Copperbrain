@@ -44,15 +44,18 @@ def test_created_project_reaches_an_accepted_pcb(tmp_path: Path, kicad_symbol_li
             "request_id": f"reach-{uuid.uuid4().hex[:12]}",
         },
     )
-    assert _call(
-        "accept_schematic",
-        {
-            "change_set_id": creation["id"],
-            "change_kind": "project_creation",
-            "confirmed": True,
-            "editor_closed": True,
-        },
-    )["status"] == "applied"
+    assert (
+        _call(
+            "accept_schematic",
+            {
+                "change_set_id": creation["id"],
+                "change_kind": "project_creation",
+                "confirmed": True,
+                "editor_closed": True,
+            },
+        )["status"]
+        == "applied"
+    )
 
     root = tmp_path / "reachable"
     session = _call("open_project", {"path": str(root)})
@@ -110,15 +113,18 @@ def test_created_project_reaches_an_accepted_pcb(tmp_path: Path, kicad_symbol_li
         },
     )
     assert schematic["valid"] is True, schematic
-    assert _call(
-        "accept_schematic",
-        {
-            "change_set_id": schematic["change_set_id"],
-            "change_kind": "schematic",
-            "confirmed": True,
-            "editor_closed": True,
-        },
-    )["status"] == "applied"
+    assert (
+        _call(
+            "accept_schematic",
+            {
+                "change_set_id": schematic["change_set_id"],
+                "change_kind": "schematic",
+                "confirmed": True,
+                "editor_closed": True,
+            },
+        )["status"]
+        == "applied"
+    )
 
     # Rollback and acceptance both invalidate the source hashes, so re-open before continuing.
     session = _call("open_project", {"path": str(root)})
@@ -153,10 +159,13 @@ def test_created_project_reaches_an_accepted_pcb(tmp_path: Path, kicad_symbol_li
     assert "place 2 schematic footprints" in diff
 
     assert _call("validate_pcb_acceptance", {"change_set_id": phase["id"]})["valid"] is True
-    assert _call(
-        "accept_pcb",
-        {"change_set_id": phase["id"], "confirmed": True, "editor_closed": True},
-    )["status"] == "applied"
+    assert (
+        _call(
+            "accept_pcb",
+            {"change_set_id": phase["id"], "confirmed": True, "editor_closed": True},
+        )["status"]
+        == "applied"
+    )
 
     # The board on disk must now carry what the aggregate promised.
     applied_session = _call("open_project", {"path": str(root)})

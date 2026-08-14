@@ -396,9 +396,7 @@ class ChangeOperation(FrozenModel):
         for kind, (required, accepted) in cls.PARAMETER_CONTRACTS.items():
             alternatives = cls.VARIANTS.get(kind)
             if alternatives is not None:
-                shapes = " OR ".join(
-                    "+".join(sorted(alternative)) for alternative in alternatives
-                )
+                shapes = " OR ".join("+".join(sorted(alternative)) for alternative in alternatives)
                 contract_lines.append(f"{kind}: exactly one of {shapes}")
             else:
                 optional = sorted(accepted - required)
@@ -1603,7 +1601,7 @@ class PcbPhaseRequest(FrozenModel):
 
 
 class PcbPhaseChangeSet(FrozenModel):
-    """Validated placement, grounding, and routing composed in one private workspace."""
+    """Validated layout, placement, grounding, and routing composed in one private workspace."""
 
     id: str
     session_id: str
@@ -1631,6 +1629,9 @@ class PcbPhaseChangeRecord(FrozenModel):
     project_root: Path
     workspace: Path
     affected_relative_files: tuple[Path, ...]
+    #: Files that were absent at prepare time and must still be absent at apply time.
+    #: ``None`` identifies legacy records that predate this precondition.
+    expected_absent_relative_files: tuple[Path, ...] | None = None
     #: The subset of affected files the apply created; rollback deletes rather than
     #: restores these, because no snapshot of them exists.
     created_relative_files: tuple[Path, ...] = ()

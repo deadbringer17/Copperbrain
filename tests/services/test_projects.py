@@ -85,8 +85,7 @@ def test_open_project_warns_and_picks_matching_board_with_two_pcbs(tmp_path: Pat
     assert session.pcb_file is not None
     assert session.pcb_file.name == "demo.kicad_pcb"
     assert any(
-        "demo.kicad_pcb" in warning and "alt.kicad_pcb" in warning
-        for warning in session.warnings
+        "demo.kicad_pcb" in warning and "alt.kicad_pcb" in warning for warning in session.warnings
     )
 
 
