@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from copperbrain.models import (
     ChangeOperation,
@@ -39,6 +39,84 @@ def test_change_operation_enforces_kind_specific_parameters() -> None:
         )
     with pytest.raises(ValidationError, match="missing x, y"):
         ChangeOperation(kind="add_component", target="U1", parameters={"lib_id": "Device:R"})
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"text": "VCC", "reference": "U1", "pin": "1", "x": 10.0, "y": 10.0},
+        {"text": "VCC"},
+    ],
+)
+def test_label_rejects_ambiguous_or_incomplete_parameters(parameters: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ChangeOperation(kind="label", target="sheet", parameters=parameters)
+
+
+def test_connect_rejects_mixed_variants() -> None:
+    with pytest.raises(ValidationError, match="mixed variants"):
+        ChangeOperation(
+            kind="connect",
+            target="sheet",
+            parameters={"x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0, "reference": "U1", "pin": "1"},
+        )
+
+
+def test_connect_multi_match_raises_distinct_message() -> None:
+    with pytest.raises(ValidationError, match="match more than one variant"):
+        ChangeOperation(
+            kind="connect",
+            target="sheet",
+            parameters={
+                "from_reference": "U1",
+                "from_pin": "1",
+                "to_reference": "U2",
+                "to_pin": "2",
+                "reference": "U3",
+                "pin": "3",
+                "x": 1.0,
+                "y": 2.0,
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"from_reference": "U1", "from_pin": "1", "to_reference": "U2", "to_pin": "2"},
+        {"reference": "U1", "pin": "1", "x": 10.0, "y": 10.0},
+        {"x1": 1.0, "y1": 2.0, "x2": 3.0, "y2": 4.0},
+    ],
+)
+def test_connect_accepts_each_single_variant(parameters: dict[str, object]) -> None:
+    assert ChangeOperation(kind="connect", target="sheet", parameters=parameters)
+
+
+def test_operation_schema_uses_anyof_and_self_describes_parameters() -> None:
+    schema = TypeAdapter(ChangeOperation).json_schema()
+
+    assert "anyOf" in schema
+    assert "oneOf" not in schema
+    description = schema["properties"]["parameters"]["description"]
+    for kind in ChangeOperation.PARAMETER_CONTRACTS:
+        assert kind in description
+    assert "lib_id" in description
+    assert "stub_length_mm" in description
+    for paper_size in ChangeOperation.PAPER_SIZES:
+        assert paper_size in description
+    assert "> 0" in description
+
+
+def test_operation_schema_documents_target_per_kind() -> None:
+    schema = TypeAdapter(ChangeOperation).json_schema()
+
+    description = schema["properties"]["target"]["description"]
+    assert "set_paper_size" in description
+    assert "ignored" in description.casefold()
+    entries = description.removeprefix("Per kind — ").split(" | ")
+    assert len(entries) == len(ChangeOperation.TARGET_CONTRACTS)
+    for kind in ChangeOperation.TARGET_CONTRACTS:
+        assert any(entry.startswith(f"{kind}: ") for entry in entries)
 
 
 def test_utc_now_is_timezone_aware() -> None:

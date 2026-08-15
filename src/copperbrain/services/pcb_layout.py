@@ -67,9 +67,18 @@ def _atomic_copy(source: Path, destination: Path) -> None:
 class PcbLayoutService:
     """Prepare a complete unrouted PCB skeleton without GUI automation."""
 
-    def __init__(self, projects: ProjectService, data_dir: Path) -> None:
+    def __init__(
+        self,
+        projects: ProjectService,
+        data_dir: Path,
+        *,
+        publish_artifacts: bool = True,
+        require_placement_score: bool = True,
+    ) -> None:
         self.projects = projects
         self.data_dir = data_dir
+        self.publish_artifacts = publish_artifacts
+        self.require_placement_score = require_placement_score
         self.layout_adapter = PcbLayoutAdapter()
         self.pcb_adapter = PcbFileAdapter()
         self.schematic_adapter = SchematicApiAdapter()
@@ -169,7 +178,7 @@ class PcbLayoutService:
         parser = self.schematic_adapter.validate(schematic)
         pcb_parser = self.pcb_adapter.validate(pcb)
         erc_before, erc_after = (
-            run_erc(detect_kicad().selected_cli, session.schematic_files[0]),
+            run_erc(detect_kicad().selected_cli, session.root_schematic),
             run_erc(detect_kicad().selected_cli, schematic),
         )
         drc_before, drc_after = (
@@ -196,8 +205,9 @@ class PcbLayoutService:
             "erc_no_new_errors": not erc_new,
             "drc_available": drc_after.available and drc_after.error is None,
             "drc_no_new_errors": not drc_new,
-            "placement_score_100": analysis.score == 100,
         }
+        if self.require_placement_score:
+            checks["placement_score_100"] = analysis.score == 100
         return (
             ValidationReport(valid=all(checks.values()), checks=checks, messages=tuple(messages)),
             erc_after,
@@ -220,7 +230,7 @@ class PcbLayoutService:
         workspace = self.data_dir / "workspaces" / identifier
         workspace.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(session.root, workspace, ignore=PROJECT_COPY_IGNORE)
-        relative_schematic = session.schematic_files[0].relative_to(session.root)
+        relative_schematic = session.root_schematic.relative_to(session.root)
         relative_pcb = session.pcb_file.relative_to(session.root)
         schematic, pcb = workspace / relative_schematic, workspace / relative_pcb
         source_rule_file = session.root / f"{session.project_file.stem}.kicad_dru"
@@ -245,11 +255,15 @@ class PcbLayoutService:
         upgrade_pcb(cli, pcb)
         validation, erc, drc, analysis = self._validate_workspace(session, schematic, pcb)
         pdf = export_pcb_pdf(cli, pcb, workspace / "Copperbrain-PCB-layout-preview.pdf")
-        preview_directory = publish_preview(workspace, session.root, identifier)
-        preview_pdf = preview_directory / pdf.relative_to(workspace)
+        if self.publish_artifacts:
+            preview_directory = publish_preview(workspace, session.root, identifier)
+            preview_pdf: Path | None = preview_directory / pdf.relative_to(workspace)
+        else:
+            preview_directory = workspace
+            preview_pdf = None
         affected: tuple[Path, ...] = (session.pcb_file,)
         if plan.footprint_overrides:
-            affected = (session.schematic_files[0], session.pcb_file)
+            affected = (session.root_schematic, session.pcb_file)
         if rule_file_changed:
             affected = (*affected, source_rule_file)
         status = ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED
@@ -300,7 +314,7 @@ class PcbLayoutService:
     ) -> tuple[ValidationReport, ErcReport, DrcReport, PlacementAnalysis]:
         prepared = self._get(change_set_id)
         session = self.projects.get_session(prepared.change_set.session_id)
-        schematic = prepared.workspace / session.schematic_files[0].relative_to(session.root)
+        schematic = prepared.workspace / session.root_schematic.relative_to(session.root)
         assert session.pcb_file is not None
         pcb = prepared.workspace / session.pcb_file.relative_to(session.root)
         return self._validate_workspace(session, schematic, pcb)

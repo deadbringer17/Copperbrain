@@ -120,3 +120,32 @@ def test_typed_placement_changes_only_selected_footprint(tmp_path: Path) -> None
             pcb,
             (PlacementOperation(reference="R1", x_mm=1, y_mm=1, layer="B.Cu"),),
         )
+
+
+def test_zone_net_names_resolves_explicit_and_numeric_nets_and_filters_by_copper_layer(
+    tmp_path: Path,
+) -> None:
+    text = FIXTURE.read_text(encoding="utf-8-sig")
+    # Add a second named net so the explicit-net_name zone and the numeric-net-code
+    # zone resolve to two different, independently verifiable net names.
+    text = text.replace('(net 1 "GND")\n', '(net 1 "GND")\n  (net 2 "PWR")\n')
+    zones = "\n".join(
+        (
+            # Explicit net_name branch: resolved straight from the zone, no lookup.
+            '  (zone (net 1) (net_name "GND") (layer "F.Cu") '
+            "(polygon (pts (xy 0.5 0.5) (xy 39.5 0.5) (xy 39.5 29.5) (xy 0.5 29.5))))",
+            # Numeric-only net branch: no net_name, must resolve through the net table.
+            '  (zone (net 2) (layer "B.Cu") '
+            "(polygon (pts (xy 0.5 0.5) (xy 39.5 0.5) (xy 39.5 29.5) (xy 0.5 29.5))))",
+            # Non-copper layer: must be filtered out even though its net resolves fine.
+            '  (zone (net 1) (net_name "SHIELD") (layer "F.SilkS") '
+            "(polygon (pts (xy 0.5 0.5) (xy 39.5 0.5) (xy 39.5 29.5) (xy 0.5 29.5))))",
+        )
+    )
+    closing = text.rfind(")")
+    pcb = tmp_path / "zones.kicad_pcb"
+    pcb.write_text(text[:closing].rstrip() + "\n" + zones + "\n)\n", encoding="utf-8")
+
+    names = PcbFileAdapter().zone_net_names(pcb)
+
+    assert names == ("GND", "PWR")

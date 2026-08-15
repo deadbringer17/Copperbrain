@@ -330,22 +330,21 @@ class PcbGroundingService:
 
     @staticmethod
     def _target_nets(request: GroundingRequest, candidates: tuple[str, ...]) -> tuple[str, ...]:
+        """Prefer the caller's reviewed ground nets; fall back to the name heuristic only."""
         if request.domains:
-            selected = tuple(item.net_name for item in request.domains)
-        elif request.net_name is not None:
-            selected = (request.net_name,)
-        else:
-            selected = candidates
-        if not selected:
-            raise CopperbrainError(ErrorCode.NOT_FOUND, "No component ground net was detected")
-        missing = tuple(item for item in selected if item not in candidates)
-        if missing:
+            return tuple(item.net_name for item in request.domains)
+        if request.net_name is not None:
+            return (request.net_name,)
+        if not candidates:
             raise CopperbrainError(
-                ErrorCode.INVALID_INPUT,
-                "Requested nets are not recognized component ground domains",
-                details={"nets": missing, "detected_ground_nets": candidates},
+                ErrorCode.NOT_FOUND,
+                "No component ground net was detected",
+                actionable_hint=(
+                    "Ground nets are auto-detected only by name (GND, AGND, PGND, VSS, 0V, "
+                    "GND_*, *_GND). Pass grounding.net_name explicitly for any other name."
+                ),
             )
-        return selected
+        return candidates
 
     @staticmethod
     def _domain_layers(
@@ -800,6 +799,19 @@ class PcbGroundingService:
             )
         )
         target_nets = self._target_nets(request, candidates)
+        on_board = {name for name, item in parsed.nets.items() if item.pad_count}
+        missing = tuple(item for item in target_nets if item not in on_board)
+        if missing:
+            raise CopperbrainError(
+                ErrorCode.NOT_FOUND,
+                "Requested ground nets are not present on the board",
+                actionable_hint="Take net names verbatim from get_pcb_summary.",
+                details={
+                    "nets": missing,
+                    "detected_ground_nets": candidates,
+                    "board_nets_with_pads": tuple(sorted(on_board)),
+                },
+            )
         domain_layers = self._domain_layers(request, target_nets, available_layers)
         shaped_two_domain = request.copper_layers == 2 and len(target_nets) == 2
         bridges = self._bridges(request, target_nets, parsed.pads)

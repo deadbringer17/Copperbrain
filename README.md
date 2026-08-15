@@ -106,10 +106,13 @@ assets. The server advertises the gated workflow in its `initialize` instruction
 Refusals keep their structure end to end: the stable error code, message, actionable hint, and
 details all reach the client, so failures never have to be recovered from log text.
 
-Handlers are dispatched onto a worker thread and serialized through a single token. KiCad CLI runs,
-routing candidates, and catalog downloads therefore never block the stdio loop — the server keeps
-answering pings and cancellations for the whole run — while shared sessions and change-set
-workspaces are still touched by one operation at a time.
+Handlers are dispatched onto a worker thread and serialized through a single token, so shared
+sessions and change-set workspaces are touched by one operation at a time. The stdio loop keeps
+answering pings for the whole run. Note that a long KiCad CLI run, routing candidate, or catalog
+download cannot be interrupted once started: the worker thread runs to completion, holds the
+token, and a cancellation is only observed after it finishes. Size routing batches accordingly —
+`COPPERBRAIN_ROUTING_TIMEOUT_SECONDS` (default 900) bounds a single run. `get_project_creation_status`
+is the one tool that bypasses the token, so an in-flight project creation stays observable.
 
 ## Three acceptance gates
 
@@ -117,8 +120,9 @@ The public MCP exposes exactly three tools that accept a validated mutation:
 
 1. `accept_schematic` for the project scaffold or schematic change set.
 2. `accept_design_rules` for reviewed widths, clearances, vias, netclasses, and assignments.
-3. `accept_pcb` for one aggregate placement, grounding, and routing change set prepared with
-   `prepare_pcb_acceptance` and rechecked with `validate_pcb_acceptance`.
+3. `accept_pcb` for one aggregate change set composed from optional layout, placement, grounding,
+   and routing stages, prepared with `prepare_pcb_acceptance` and rechecked with
+   `validate_pcb_acceptance`.
 
 Granular PCB prepare/preview/validate/apply/rollback functions are internal and are not MCP tools.
 They modify only the private aggregate workspace. `rollback_accepted_phase` is an explicit recovery
@@ -145,6 +149,9 @@ open a project read-only and hash its sources. `get_project_summary` returns she
 electrical nets, and power symbols; `analyze_schematic` returns deterministic, evidence-backed
 observations; `trace_net` returns every pin KiCad assigns to one exact net name. `run_erc` and
 `run_drc` run KiCad's checks and normalize violations without touching project files.
+Opened sessions are persisted in Copperbrain's private data directory and can be recovered after
+an MCP restart; reopening the project remains necessary if the persisted record is unavailable or
+the source project has changed.
 
 ## Schematic changes via MCP
 
@@ -273,11 +280,12 @@ thermal, return-path, EMC, SI/PI, stackup, or DFM certification.
 
 ## Headless PCB initialization via MCP
 
-For an empty board, the internal layout composer accepts a typed rectangular outline, one
-placement for every physical schematic footprint, optional fixed M3 mounting holes, and explicit
-footprint overrides. It synchronizes footprints, builds the unrouted PCB, and runs comparative
-ERC/DRC and placement analysis inside the aggregate workspace without publishing an intermediate
-preview. There is no separate layout preview or acceptance.
+For an empty board, `prepare_pcb_acceptance` accepts an optional `layout` stage: a typed
+rectangular outline, one placement for every physical schematic footprint, and optional fixed M3
+mounting holes. It synchronizes footprints, builds the unrouted PCB, and runs comparative ERC/DRC
+inside the aggregate workspace. There is no separate layout preview or acceptance — it is covered
+by the single PCB gate. Footprint substitutions are a schematic change: send them to
+`prepare_schematic_change` as `update_property` operations before preparing the PCB.
 
 The bounded motor-driver reference helpers demonstrate this flow for a provisional 12 V,
 20 A brushed-DC H-bridge using DRV8701, four external 60 V MOSFETs, ATtiny1616, half-duplex

@@ -1,4 +1,4 @@
-"""Aggregate placement, grounding, and routing behind one PCB acceptance gate."""
+"""Aggregate layout, placement, grounding, and routing behind one PCB acceptance gate."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from copperbrain.services.outputs import (
 )
 from copperbrain.services.pcb_design import PcbDesignService
 from copperbrain.services.pcb_grounding import PcbGroundingService
+from copperbrain.services.pcb_layout import PcbLayoutService
 from copperbrain.services.pcb_routing import PcbRoutingService
 from copperbrain.services.projects import ProjectService, aggregate_hash, hash_file
 
@@ -43,6 +44,27 @@ class _PreparedPcbPhase:
     change_set: PcbPhaseChangeSet
     workspace: Path
     snapshot: Path | None = None
+    #: Files proven absent at prepare time. ``None`` preserves legacy-record behavior.
+    expected_absent_files: tuple[Path, ...] | None = None
+    #: Affected files that were absent from the live project when apply() ran.
+    created_files: tuple[Path, ...] = ()
+
+
+def _is_absent(path: Path) -> bool:
+    """Report whether a path is genuinely missing rather than merely unreadable.
+
+    ``Path.is_file()`` answers ``False`` for a whole family of stat failures it
+    deems ignorable -- a stale descriptor, a not-ready or unresolvable network
+    share -- so a file that exists but cannot be stat'd would be mistaken for one
+    this change created, and rollback would delete a file the user actually had.
+    Only a real absence counts here; every other error propagates and aborts the
+    apply before anything is written.
+    """
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
@@ -55,6 +77,29 @@ def _atomic_copy(source: Path, destination: Path) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def _atomic_create(source: Path, destination: Path) -> None:
+    """Publish a complete file atomically, refusing to replace an existing path."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
+    os.close(descriptor)
+    linked = False
+    try:
+        shutil.copy2(source, temporary)
+        # A same-directory hard link atomically exposes the fully written file and fails
+        # if another process created the destination after our absence check.
+        os.link(temporary, destination)
+        linked = True
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            # Once linked, the complete destination is already committed. A failure to remove
+            # only the private temporary name must not make the caller roll back that file as if
+            # publication had failed.
+            if not linked:
+                raise
 
 
 class PcbPhaseService:
@@ -83,9 +128,17 @@ class PcbPhaseService:
 
     @staticmethod
     def _current_hashes(session: ProjectSession) -> dict[str, str]:
+        relative_paths = set(session.hashes)
+        # Detect source files created after open_project as well as edits/deletions of the
+        # original set. In particular, a newly introduced design-rules file must make a
+        # prepared layout stale instead of being silently adopted as an apply target.
+        for pattern in ("*.kicad_pro", "*.pro", "*.kicad_sch", "*.kicad_pcb", "*.kicad_dru"):
+            relative_paths.update(
+                str(path.relative_to(session.root)) for path in session.root.glob(pattern)
+            )
         return {
             relative: hash_file(session.root / relative)
-            for relative in session.hashes
+            for relative in sorted(relative_paths)
             if (session.root / relative).is_file()
         }
 
@@ -96,6 +149,14 @@ class PcbPhaseService:
             workspace=prepared.workspace.resolve(),
             affected_relative_files=tuple(
                 path.resolve().relative_to(root) for path in prepared.change_set.affected_files
+            ),
+            expected_absent_relative_files=(
+                tuple(path.resolve().relative_to(root) for path in prepared.expected_absent_files)
+                if prepared.expected_absent_files is not None
+                else None
+            ),
+            created_relative_files=tuple(
+                path.resolve().relative_to(root) for path in prepared.created_files
             ),
             change_set=prepared.change_set,
             snapshot=prepared.snapshot.resolve() if prepared.snapshot is not None else None,
@@ -141,6 +202,12 @@ class PcbPhaseService:
             ),
             workspace=workspace,
             snapshot=record.snapshot.resolve() if record.snapshot is not None else None,
+            expected_absent_files=(
+                tuple(session.root / path for path in record.expected_absent_relative_files)
+                if record.expected_absent_relative_files is not None
+                else None
+            ),
+            created_files=tuple(session.root / path for path in record.created_relative_files),
         )
         self._changes[change_set_id] = prepared
         return prepared
@@ -150,6 +217,20 @@ class PcbPhaseService:
             return self._changes[change_set_id]
         except KeyError:
             return self._load(change_set_id)
+
+    @staticmethod
+    def _restore(
+        project_root: Path,
+        snapshot: Path,
+        affected_files: tuple[Path, ...],
+        created_files: tuple[Path, ...],
+    ) -> None:
+        """Undo an apply: restore what existed before and delete what it created."""
+        for affected in affected_files:
+            if affected in created_files:
+                affected.unlink(missing_ok=True)
+            else:
+                _atomic_copy(snapshot / affected.relative_to(project_root), affected)
 
     @staticmethod
     def _new_errors(before: DrcReport, after: DrcReport) -> Counter[tuple[str | None, str]]:
@@ -184,6 +265,10 @@ class PcbPhaseService:
 
         workspace_projects = ProjectService()
         workspace_session = workspace_projects.open_project(workspace)
+        # open_project resolves its argument, so child change sets report paths under
+        # this root rather than under `workspace` verbatim. Keep it for the one
+        # translation back into live-project paths that the layout stage needs.
+        workspace_root = workspace_session.root
         design = PcbDesignService(
             workspace_projects,
             child_data,
@@ -199,6 +284,58 @@ class PcbPhaseService:
             routing_backend=self.routing_backend,
             publish_artifacts=False,
         )
+        layout = PcbLayoutService(
+            workspace_projects,
+            child_data,
+            publish_artifacts=False,
+            require_placement_score=False,
+        )
+
+        # Layout runs first: it is the only stage that can turn a freshly created,
+        # footprint-free board into something the later stages can operate on.
+        extra_affected: list[Path] = []
+        if request.layout is not None:
+            layout_change = layout.prepare(workspace_session.id, request.layout)
+            if layout_change.status is not ChangeStatus.VALIDATED:
+                raise CopperbrainError(
+                    ErrorCode.VALIDATION_FAILED,
+                    "Aggregate PCB layout did not validate",
+                    actionable_hint=(
+                        "Review validation_report.messages: every schematic footprint needs "
+                        "exactly one placement inside the outline."
+                    ),
+                    details={
+                        "change_set_id": layout_change.id,
+                        "messages": layout_change.validation_report.messages,
+                    },
+                )
+            # A child stage's affected_files declares what must reach the live project
+            # for the change to be coherent. Refuse anything this gate cannot carry
+            # rather than dropping it, which would leave the live project silently
+            # different from the workspace that was DRC'd, previewed, and approved.
+            # These are workspace paths; prepare() translates them to live paths below.
+            for workspace_file in layout_change.affected_files:
+                if workspace_file.suffix == ".kicad_pcb":
+                    continue  # already carried by live_pcb
+                if workspace_file.suffix == ".kicad_dru":
+                    extra_affected.append(workspace_file)
+                    continue
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "Layout stage reported a file the PCB gate cannot apply",
+                    actionable_hint=(
+                        "Schematic-affecting changes belong to prepare_schematic_change, "
+                        "not the PCB acceptance gate."
+                    ),
+                    details={
+                        "change_set_id": layout_change.id,
+                        "file": workspace_file.name,
+                    },
+                )
+            layout.apply(layout_change.id, confirmed=True, editor_closed=True)
+            child_ids.append(layout_change.id)
+            semantic_diff.extend(layout_change.semantic_diff)
+            workspace_session = workspace_projects.open_project(workspace)
 
         if request.placement_operations:
             placement_change = design.prepare(workspace_session.id, request.placement_operations)
@@ -213,22 +350,31 @@ class PcbPhaseService:
             semantic_diff.extend(placement_change.semantic_diff)
             workspace_session = workspace_projects.open_project(workspace)
 
-        grounding_change = grounding.prepare(workspace_session.id, request.grounding)
-        if grounding_change.status is not ChangeStatus.VALIDATED:
-            raise CopperbrainError(
-                ErrorCode.VALIDATION_FAILED,
-                "Aggregate PCB grounding did not validate",
-                details={"change_set_id": grounding_change.id},
+        reviewed_ground_planes: tuple[str, ...] = ()
+        if request.grounding is not None:
+            grounding_change = grounding.prepare(workspace_session.id, request.grounding)
+            if grounding_change.status is not ChangeStatus.VALIDATED:
+                raise CopperbrainError(
+                    ErrorCode.VALIDATION_FAILED,
+                    "Aggregate PCB grounding did not validate",
+                    details={"change_set_id": grounding_change.id},
+                )
+            grounding.apply(grounding_change.id, confirmed=True, editor_closed=True)
+            child_ids.append(grounding_change.id)
+            semantic_diff.extend(grounding_change.semantic_diff)
+            workspace_session = workspace_projects.open_project(workspace)
+            reviewed_ground_planes = tuple(
+                sorted(
+                    domain.net_name
+                    for domain in grounding_change.plan.domains
+                    if domain.plane_layers
+                )
             )
-        grounding.apply(grounding_change.id, confirmed=True, editor_closed=True)
-        child_ids.append(grounding_change.id)
-        semantic_diff.extend(grounding_change.semantic_diff)
-        workspace_session = workspace_projects.open_project(workspace)
-        reviewed_ground_planes = tuple(
-            sorted(
-                domain.net_name for domain in grounding_change.plan.domains if domain.plane_layers
-            )
-        )
+
+        if request.grounding is None:
+            workspace_pcb = workspace_session.pcb_file
+            assert workspace_pcb is not None
+            reviewed_ground_planes = self.adapter.zone_net_names(workspace_pcb)
 
         for batch in request.routing_batches:
             routing_batch = batch.model_copy(
@@ -303,18 +449,24 @@ class PcbPhaseService:
         )
         preview = publish_preview(workspace, session.root, identifier, phase="pcb")
         live_pcb = session.pcb_file
+        affected_files: tuple[Path, ...] = (live_pcb,)
+        for workspace_file in extra_affected:
+            live_file = session.root / workspace_file.relative_to(workspace_root)
+            if live_file not in affected_files:
+                affected_files = (*affected_files, live_file)
         change_set = PcbPhaseChangeSet(
             id=identifier,
             session_id=session.id,
             project_hash=aggregate_hash(current),
             request=request,
-            affected_files=(live_pcb,),
+            affected_files=affected_files,
             source_hashes=current,
             child_change_set_ids=tuple(child_ids),
             metrics_run_ids=tuple(metrics_run_ids),
             semantic_diff=tuple(semantic_diff),
             risks=(
-                "One approval applies placement, grounding, and every reviewed routing batch",
+                "One approval applies every supplied layout, placement, grounding, and "
+                "routing stage",
                 "A clean DRC does not certify SI, PI, EMC, thermal, impedance, or DFM behavior",
                 "KiCad must be saved and closed before the aggregate apply",
             ),
@@ -325,7 +477,16 @@ class PcbPhaseService:
             preview_pdf=preview / pdf.relative_to(workspace),
             status=ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED,
         )
-        prepared = _PreparedPcbPhase(change_set=change_set, workspace=workspace)
+        expected_absent_files = tuple(
+            affected
+            for affected in affected_files
+            if str(affected.relative_to(session.root)) not in current
+        )
+        prepared = _PreparedPcbPhase(
+            change_set=change_set,
+            workspace=workspace,
+            expected_absent_files=expected_absent_files,
+        )
         self._changes[identifier] = prepared
         self._persist(prepared, session.root)
         return change_set
@@ -342,7 +503,7 @@ class PcbPhaseService:
         drc = run_drc(detect_kicad().selected_cli, pcb)
         new_errors = self._new_errors(baseline_drc, drc)
         complete_ok = routing.complete or not prepared.change_set.request.require_board_complete
-        return ValidationReport(
+        report = ValidationReport(
             valid=(
                 structural.valid
                 and drc.available
@@ -356,15 +517,33 @@ class PcbPhaseService:
                 "drc_command_ok": drc.error is None,
                 "drc_no_new_errors": not new_errors,
                 "board_routing_complete": routing.complete,
+                "board_completion_required": prepared.change_set.request.require_board_complete,
             },
             messages=(
                 *structural.messages,
+                *(
+                    (
+                        f"Aggregate PCB leaves {routing.unrouted_connection_count} "
+                        "connection(s) open",
+                    )
+                    if not complete_ok
+                    else ()
+                ),
                 *(
                     f"New DRC error: {code or 'unknown'}: {message} (x{count})"
                     for (code, message), count in new_errors.items()
                 ),
             ),
         )
+        if prepared.change_set.status in {ChangeStatus.PREPARED, ChangeStatus.VALIDATED}:
+            prepared.change_set = prepared.change_set.model_copy(
+                update={
+                    "status": (ChangeStatus.VALIDATED if report.valid else ChangeStatus.PREPARED),
+                    "validation_report": report,
+                }
+            )
+            self._persist(prepared, session.root)
+        return report
 
     def apply(
         self, change_set_id: str, *, confirmed: bool, editor_closed: bool
@@ -391,27 +570,86 @@ class PcbPhaseService:
             prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
             self._persist(prepared, session.root)
             raise CopperbrainError(ErrorCode.CONFLICT, "PCB phase change set is stale")
+        if prepared.expected_absent_files is not None:
+            unexpectedly_present = tuple(
+                path for path in prepared.expected_absent_files if not _is_absent(path)
+            )
+            if unexpectedly_present:
+                prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
+                self._persist(prepared, session.root)
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "PCB phase change set is stale because a new target file now exists",
+                    actionable_hint=(
+                        "Open the project again and prepare a new PCB acceptance so the existing "
+                        "file is included in the reviewed baseline."
+                    ),
+                    details={
+                        "files": tuple(
+                            str(path.relative_to(session.root)) for path in unexpectedly_present
+                        )
+                    },
+                )
         validation = self.validate(change_set_id)
         if not validation.valid:
             raise CopperbrainError(ErrorCode.VALIDATION_FAILED, "PCB phase revalidation failed")
         snapshot_id = uuid.uuid4().hex
         snapshot = self.data_dir / "snapshots" / snapshot_id
         snapshot.mkdir(parents=True, exist_ok=False)
+        # A layout stage can introduce a file the live project never had. It has no
+        # snapshot entry, so record it now: rollback deletes it instead of restoring.
+        created = (
+            prepared.expected_absent_files
+            if prepared.expected_absent_files is not None
+            else tuple(affected for affected in change_set.affected_files if _is_absent(affected))
+        )
         for affected in change_set.affected_files:
             relative = affected.relative_to(session.root)
             destination = snapshot / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(affected, destination)
+            # Driven by `created` rather than a second probe: the snapshot and the
+            # delete-on-rollback set must never disagree about a single file.
+            if affected not in created:
+                shutil.copy2(affected, destination)
+        written_created: list[Path] = []
+        active_affected: Path | None = None
         try:
             for affected in change_set.affected_files:
+                active_affected = affected
                 relative = affected.relative_to(session.root)
-                _atomic_copy(prepared.workspace / relative, affected)
-        except Exception:
-            for affected in change_set.affected_files:
-                relative = affected.relative_to(session.root)
-                _atomic_copy(snapshot / relative, affected)
+                if affected in created:
+                    _atomic_create(prepared.workspace / relative, affected)
+                    written_created.append(affected)
+                else:
+                    _atomic_copy(prepared.workspace / relative, affected)
+        except Exception as exc:
+            restore_targets = tuple(
+                affected
+                for affected in change_set.affected_files
+                if affected not in created or affected in written_created
+            )
+            self._restore(session.root, snapshot, restore_targets, tuple(written_created))
+            if isinstance(exc, FileExistsError):
+                prepared.change_set = change_set.model_copy(update={"status": ChangeStatus.STALE})
+                self._persist(prepared, session.root)
+                raise CopperbrainError(
+                    ErrorCode.CONFLICT,
+                    "PCB phase change set became stale while creating a new target file",
+                    actionable_hint=(
+                        "Open the project again and prepare a new PCB acceptance so the existing "
+                        "file is included in the reviewed baseline."
+                    ),
+                    details={
+                        "file": (
+                            str(active_affected.relative_to(session.root))
+                            if active_affected is not None
+                            else None
+                        )
+                    },
+                ) from exc
             raise
         prepared.snapshot = snapshot
+        prepared.created_files = created
         prepared.change_set = change_set.model_copy(
             update={"status": ChangeStatus.APPLIED, "snapshot_id": snapshot_id}
         )
@@ -436,9 +674,12 @@ class PcbPhaseService:
             editor_name="PCB Editor",
             pcb_only=True,
         )
-        for affected in prepared.change_set.affected_files:
-            relative = affected.relative_to(session.root)
-            _atomic_copy(prepared.snapshot / relative, affected)
+        self._restore(
+            session.root,
+            prepared.snapshot,
+            prepared.change_set.affected_files,
+            prepared.created_files,
+        )
         prepared.change_set = prepared.change_set.model_copy(
             update={"status": ChangeStatus.ROLLED_BACK}
         )

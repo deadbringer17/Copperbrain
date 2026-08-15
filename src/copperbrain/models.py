@@ -70,10 +70,12 @@ class ProjectSession(FrozenModel):
     root: Path
     project_file: Path
     schematic_files: tuple[Path, ...]
+    root_schematic: Path
     pcb_file: Path | None = None
     hashes: dict[str, str]
     kicad_version: str | None = None
     opened_at: datetime = Field(default_factory=utc_now)
+    warnings: tuple[str, ...] = ()
 
 
 class Component(FrozenModel):
@@ -225,6 +227,30 @@ class ChangeOperation(FrozenModel):
         "stub_length_mm",
     }
     BOOLEAN_PARAMETERS: ClassVar[set[str]] = {"hidden"}
+    PAPER_SIZES: ClassVar[tuple[str, ...]] = ("A4", "A3", "A2", "A1", "A0")
+    STUB_LENGTH_MIN_MM: ClassVar[float] = 0
+    VARIANTS: ClassVar[dict[str, tuple[frozenset[str], ...]]] = {
+        "connect": (
+            frozenset({"from_reference", "from_pin", "to_reference", "to_pin"}),
+            frozenset({"reference", "pin", "x", "y"}),
+            frozenset({"x1", "y1", "x2", "y2"}),
+        ),
+        "label": (
+            frozenset({"text", "reference", "pin"}),
+            frozenset({"text", "x", "y"}),
+        ),
+    }
+    TARGET_CONTRACTS: ClassVar[dict[str, str]] = {
+        "add_component": "reference designator to create, for example R12",
+        "replace_component": "reference designator of the existing component to replace",
+        "update_property": "reference designator whose property changes",
+        "move_component": "reference designator to move",
+        "relayout_pin_label": "ignored; the component comes from parameters.reference",
+        "connect": "ignored; pass an empty string",
+        "label": "ignored; pass an empty string",
+        "no_connect": "ignored; the pin comes from parameters.reference and parameters.pin",
+        "set_paper_size": "ignored; pass an empty string",
+    }
     kind: Literal[
         "add_component",
         "replace_component",
@@ -239,41 +265,46 @@ class ChangeOperation(FrozenModel):
     target: str
     parameters: dict[str, str | int | float | bool] = Field(
         default_factory=dict,
-        description="Kind-specific parameters; inspect the operation oneOf variants for fields.",
+        description="Kind-specific parameters; see the parameters property description below "
+        "for the exact per-kind contract.",
     )
 
     @model_validator(mode="after")
     def validate_parameter_contract(self) -> ChangeOperation:
         required, accepted = self.PARAMETER_CONTRACTS[self.kind]
         supplied = set(self.parameters)
-        missing = sorted(required - supplied)
-        extra = sorted(supplied - accepted)
-        if self.kind == "connect":
-            variants = (
-                {"from_reference", "from_pin", "to_reference", "to_pin"},
-                {"reference", "pin", "x", "y"},
-                {"x1", "y1", "x2", "y2"},
-            )
-            if not any(variant <= supplied for variant in variants):
+        variants = self.VARIANTS.get(self.kind)
+        if variants is not None:
+            matched = [variant for variant in variants if variant <= supplied]
+            if len(matched) != 1:
+                readable = "; ".join("/".join(sorted(variant)) for variant in variants)
+                problem = "match no variant" if not matched else "match more than one variant"
                 raise ValueError(
-                    "connect parameters must match one of: from_reference/from_pin/"
-                    "to_reference/to_pin; reference/pin/x/y; x1/y1/x2/y2"
+                    f"{self.kind} parameters {problem}; supply exactly one of: {readable}"
                 )
-        elif self.kind == "label":
-            if not ({"text", "reference", "pin"} <= supplied or {"text", "x", "y"} <= supplied):
-                raise ValueError(
-                    "label parameters must contain text plus reference/pin or text plus x/y"
-                )
-        if missing or extra:
-            parts = []
-            if missing:
-                parts.append(f"missing {', '.join(missing)}")
+            matched_variant = matched[0]
+            extra = sorted(supplied - matched_variant)
             if extra:
-                parts.append(f"unsupported {', '.join(extra)}")
-            raise ValueError(
-                f"{self.kind} parameters: {'; '.join(parts)}; accepted fields: "
-                f"{', '.join(sorted(accepted))}"
-            )
+                matched_desc = "/".join(sorted(matched_variant))
+                raise ValueError(
+                    f"{self.kind} parameters mixed variants: matched {matched_desc} but also "
+                    f"supplied {', '.join(extra)} from a different variant; supply parameters "
+                    f"for exactly one variant, not a mix; accepted fields for the {matched_desc} "
+                    f"variant: {matched_desc}"
+                )
+        else:
+            missing = sorted(required - supplied)
+            extra = sorted(supplied - accepted)
+            if missing or extra:
+                parts = []
+                if missing:
+                    parts.append(f"missing {', '.join(missing)}")
+                if extra:
+                    parts.append(f"unsupported {', '.join(extra)}")
+                raise ValueError(
+                    f"{self.kind} parameters: {'; '.join(parts)}; accepted fields: "
+                    f"{', '.join(sorted(accepted))}"
+                )
         invalid_types = []
         for name, value in self.parameters.items():
             if name in self.NUMERIC_PARAMETERS and (
@@ -290,15 +321,12 @@ class ChangeOperation(FrozenModel):
                 invalid_types.append(f"{name} must be a string")
         if invalid_types:
             raise ValueError(f"{self.kind} parameters: {'; '.join(invalid_types)}")
-        if self.kind == "set_paper_size" and self.parameters["paper"] not in {
-            "A4",
-            "A3",
-            "A2",
-            "A1",
-            "A0",
-        }:
-            raise ValueError("set_paper_size paper must be A4, A3, A2, A1, or A0")
-        if self.kind == "relayout_pin_label" and float(self.parameters["stub_length_mm"]) <= 0:
+        if self.kind == "set_paper_size" and self.parameters["paper"] not in self.PAPER_SIZES:
+            raise ValueError(f"set_paper_size paper must be one of {', '.join(self.PAPER_SIZES)}")
+        if (
+            self.kind == "relayout_pin_label"
+            and float(self.parameters["stub_length_mm"]) <= self.STUB_LENGTH_MIN_MM
+        ):
             raise ValueError("relayout_pin_label stub_length_mm must be greater than zero")
         return self
 
@@ -326,26 +354,20 @@ class ChangeOperation(FrozenModel):
             }
             if required:
                 parameter_schema["required"] = sorted(required)
-            if kind == "connect":
-                parameter_schema["oneOf"] = [
-                    {"required": ["from_reference", "from_pin", "to_reference", "to_pin"]},
-                    {"required": ["reference", "pin", "x", "y"]},
-                    {"required": ["x1", "y1", "x2", "y2"]},
-                ]
-            elif kind == "label":
-                parameter_schema["oneOf"] = [
-                    {"required": ["text", "reference", "pin"]},
-                    {"required": ["text", "x", "y"]},
+            alternatives = cls.VARIANTS.get(kind)
+            if alternatives is not None:
+                parameter_schema["anyOf"] = [
+                    {"required": sorted(alternative)} for alternative in alternatives
                 ]
             elif kind == "set_paper_size":
                 parameter_properties["paper"] = {
                     "type": "string",
-                    "enum": ["A4", "A3", "A2", "A1", "A0"],
+                    "enum": list(cls.PAPER_SIZES),
                 }
             elif kind == "relayout_pin_label":
                 parameter_properties["stub_length_mm"] = {
                     "type": "number",
-                    "exclusiveMinimum": 0,
+                    "exclusiveMinimum": cls.STUB_LENGTH_MIN_MM,
                 }
             variants.append(
                 {
@@ -360,7 +382,43 @@ class ChangeOperation(FrozenModel):
                     "additionalProperties": False,
                 }
             )
-        schema["oneOf"] = variants
+        schema["anyOf"] = variants
+        field_hints: dict[str, str] = {
+            "paper": f"one of {', '.join(cls.PAPER_SIZES)}",
+            "stub_length_mm": f"> {cls.STUB_LENGTH_MIN_MM:g}",
+        }
+
+        def describe_field(name: str) -> str:
+            hint = field_hints.get(name)
+            return f"{name} ({hint})" if hint else name
+
+        contract_lines: list[str] = []
+        for kind, (required, accepted) in cls.PARAMETER_CONTRACTS.items():
+            alternatives = cls.VARIANTS.get(kind)
+            if alternatives is not None:
+                shapes = " OR ".join("+".join(sorted(alternative)) for alternative in alternatives)
+                contract_lines.append(f"{kind}: exactly one of {shapes}")
+            else:
+                optional = sorted(accepted - required)
+                required_desc = ", ".join(describe_field(name) for name in sorted(required))
+                suffix = (
+                    f" (optional: {', '.join(describe_field(name) for name in optional)})"
+                    if optional
+                    else ""
+                )
+                contract_lines.append(f"{kind}: {required_desc or 'none'}{suffix}")
+        schema["properties"]["parameters"]["description"] = (
+            "Kind-specific parameters. Required fields per kind — "
+            + "; ".join(contract_lines)
+            + ". Numeric fields: "
+            + ", ".join(sorted(cls.NUMERIC_PARAMETERS))
+            + ". Boolean fields: "
+            + ", ".join(sorted(cls.BOOLEAN_PARAMETERS))
+            + ". Every other field is a string. No field may be placed outside parameters."
+        )
+        schema["properties"]["target"]["description"] = "Per kind — " + " | ".join(
+            f"{kind}: {meaning}" for kind, meaning in cls.TARGET_CONTRACTS.items()
+        )
         return schema
 
 
@@ -1496,14 +1554,54 @@ class PcbFinalizationResult(FrozenModel):
 class PcbPhaseRequest(FrozenModel):
     """One aggregate PCB recipe covered by the final PCB acceptance gate."""
 
+    layout: PcbLayoutPlan | None = Field(
+        default=None,
+        description=(
+            "Headless board initialization for a board that has no footprints yet: rectangular "
+            "outline, one placement per physical schematic footprint, optional M3 holes. Omit "
+            "for a board that already carries footprints."
+        ),
+    )
     placement_operations: tuple[PlacementOperation, ...] = ()
-    grounding: GroundingRequest = Field(default_factory=GroundingRequest)
-    routing_batches: Annotated[tuple[RoutingRequest, ...], Field(min_length=1)]
+    grounding: GroundingRequest | None = Field(
+        default=None,
+        description=(
+            "Reviewed ground-plane intent. Omit to leave existing copper untouched; a board "
+            "that already has ground zones needs replace_existing_planes=true to re-pour."
+        ),
+    )
+    routing_batches: tuple[RoutingRequest, ...] = Field(
+        default=(),
+        description=(
+            "Small homogeneous net batches. Keep high-current, high-voltage, differential, and "
+            "timing-critical nets out of generic batches. May be empty for a placement-only or "
+            "layout-only change set."
+        ),
+    )
     require_board_complete: bool = True
+
+    @model_validator(mode="after")
+    def at_least_one_stage(self) -> PcbPhaseRequest:
+        if not (
+            self.layout is not None
+            or self.placement_operations
+            or self.grounding is not None
+            or self.routing_batches
+        ):
+            raise ValueError(
+                "a PCB change set needs at least one of: layout, placement_operations, "
+                "grounding, routing_batches"
+            )
+        if self.layout is not None and self.layout.footprint_overrides:
+            raise ValueError(
+                "footprint_overrides change the schematic and belong to prepare_schematic_change "
+                "as update_property operations, not to the PCB acceptance gate"
+            )
+        return self
 
 
 class PcbPhaseChangeSet(FrozenModel):
-    """Validated placement, grounding, and routing composed in one private workspace."""
+    """Validated layout, placement, grounding, and routing composed in one private workspace."""
 
     id: str
     session_id: str
@@ -1531,6 +1629,12 @@ class PcbPhaseChangeRecord(FrozenModel):
     project_root: Path
     workspace: Path
     affected_relative_files: tuple[Path, ...]
+    #: Files that were absent at prepare time and must still be absent at apply time.
+    #: ``None`` identifies legacy records that predate this precondition.
+    expected_absent_relative_files: tuple[Path, ...] | None = None
+    #: The subset of affected files the apply created; rollback deletes rather than
+    #: restores these, because no snapshot of them exists.
+    created_relative_files: tuple[Path, ...] = ()
     change_set: PcbPhaseChangeSet
     snapshot: Path | None = None
 

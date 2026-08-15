@@ -78,9 +78,9 @@ the returned preview and risks -> validate -> accept.
 
 There are exactly three acceptance gates, and each one needs explicit user consent for
 `confirmed`: accept_schematic (scaffold or schematic), accept_design_rules (widths, clearances,
-vias, netclasses), and accept_pcb (one aggregate placement + grounding + routing change set built
-by prepare_pcb_acceptance). Never pass confirmed=true on your own initiative, and only pass
-editor_closed=true after the user has saved and closed the relevant KiCad editor.
+vias, netclasses), and accept_pcb (one aggregate change set built by prepare_pcb_acceptance from
+optional layout, placement, grounding, and routing stages). A newly created project has an empty
+board: its first prepare_pcb_acceptance needs a `layout` stage.
 
 rollback_accepted_phase is an explicit recovery command, not a fourth gate.
 
@@ -91,7 +91,7 @@ engineering gates that remain unassessed.
 
 mcp = FastMCP("Copperbrain", instructions=INSTRUCTIONS)
 settings = Settings.from_environment()
-projects = ProjectService()
+projects = ProjectService(session_dir=settings.data_dir / "sessions")
 project_creation = ProjectCreationService(settings.data_dir)
 assets = AssetService()
 symbol_scaffolds = SymbolScaffoldService(settings.data_dir)
@@ -132,8 +132,9 @@ _Parameters = ParamSpec("_Parameters")
 _Result = TypeVar("_Result")
 
 #: KiCad CLI runs, routing backends, and catalog downloads block for minutes. They are executed on
-#: a worker thread so the stdio loop keeps answering pings and cancellations, and serialized
-#: through one token so shared sessions and change-set workspaces keep their current semantics.
+#: a worker thread so the stdio loop keeps answering pings, and serialized through one token so
+#: shared sessions and change-set workspaces keep their current semantics. A running handler is
+#: not cancellable: the thread holds the token until the underlying subprocess returns.
 _HANDLER_LIMITER = anyio.CapacityLimiter(1)
 
 Quantity = Annotated[int, Field(ge=1, description="Board or component quantity")]
@@ -175,21 +176,26 @@ def _guarded(call: Callable[[], _Result]) -> _Result:
 def _validation_message(error: ValidationError) -> str:
     """Render stable caller-facing input diagnostics without Pydantic implementation details."""
     issues: list[dict[str, object]] = []
+    schematic_operation_issue = False
     for item in error.errors(include_url=False, include_context=False, include_input=False):
         location = ".".join(str(part) for part in item.get("loc", ())) or "request"
         message = str(item.get("msg", "Invalid value"))
         issue: dict[str, object] = {"field": location, "message": message}
         if item.get("type") == "extra_forbidden" and location.startswith("operations."):
             issue["accepted_container"] = "operations[].parameters"
+            schematic_operation_issue = True
         issues.append(issue)
+    hint = (
+        "Place kind-specific fields inside operations[].parameters; the accepted names for each "
+        "kind are listed in the operations item description."
+        if schematic_operation_issue
+        else "Correct the listed fields against the tool's published JSON Schema."
+    )
     return structured_message(
         CopperbrainError(
             ErrorCode.INVALID_INPUT,
             "Tool arguments do not match the published schema",
-            actionable_hint=(
-                "Inspect the tool schema and, for schematic operations, place kind-specific "
-                "fields inside operations[].parameters."
-            ),
+            actionable_hint=hint,
             details={"issues": issues},
         )
     )
@@ -334,7 +340,7 @@ def accept_schematic(
     change_set_id: str,
     change_kind: SchematicChangeKind,
     confirmed: bool,
-    editor_closed: bool = True,
+    editor_closed: bool,
     verbosity: ResponseVerbosity = "summary",
 ) -> dict[str, object]:
     """First and only schematic-phase acceptance, including optional project creation.
@@ -342,6 +348,9 @@ def accept_schematic(
     Applies a change set prepared by prepare_project_creation or prepare_schematic_change after
     the user reviewed its preview. Set confirmed only on explicit user consent, and editor_closed
     only once the user has saved and closed the KiCad schematic editor.
+
+    editor_closed is ignored for change_kind="project_creation": that phase creates files in a
+    directory KiCad has never opened.
     """
     if change_kind == "project_creation":
         return project_creation.apply(change_set_id, confirmed=confirmed).model_dump(mode="json")
@@ -381,12 +390,15 @@ def prepare_pcb_acceptance(
     session_id: str,
     request: PcbPhaseRequest,
 ) -> dict[str, object]:
-    """Compose placement, grounding, and reviewed routing batches into one PCB preview.
+    """Compose layout, placement, grounding, and reviewed routing into one PCB preview.
 
-    Mutates only a private workspace and republishes the project's pcb preview; the board itself
-    is untouched until accept_pcb. Route in small homogeneous batches rather than one whole-board
-    request, and keep high-current, high-voltage, differential, and timing-critical nets out of
-    generic batches.
+    Supply `layout` when the board has no footprints yet — after project creation the board is
+    empty, and this stage synchronizes footprints from the schematic, draws the rectangular
+    outline, and adds mounting holes. Omit it for a board that already carries footprints. Every
+    other stage is optional too; supply at least one. Mutates only a private workspace and
+    republishes the project's pcb preview; the board itself is untouched until accept_pcb. Route
+    in small homogeneous batches rather than one whole-board request, and keep high-current,
+    high-voltage, differential, and timing-critical nets out of generic batches.
     """
     normalized = PcbPhaseRequest.model_validate(request)
     return pcb_phase.prepare(session_id, normalized).model_dump(mode="json")
@@ -408,7 +420,7 @@ def accept_pcb(
     confirmed: bool,
     editor_closed: bool,
 ) -> dict[str, object]:
-    """Third and final acceptance atomically applies placement, grounding, and routing.
+    """Third and final acceptance atomically applies the reviewed aggregate PCB stages.
 
     Requires explicit user consent and a saved, closed KiCad PCB editor. A restorable snapshot is
     kept for rollback_accepted_phase.
@@ -424,7 +436,7 @@ def accept_pcb(
 def rollback_accepted_phase(
     phase: AcceptedPhase,
     change_set_id: AcceptedChangeSetId,
-    editor_closed: bool = True,
+    editor_closed: bool,
 ) -> dict[str, object]:
     """Explicit recovery command; invoking it is the rollback confirmation, not a fourth gate.
 
@@ -432,6 +444,9 @@ def rollback_accepted_phase(
     this same phase; it is not an arbitrary ID. Restores that byte-exact snapshot only when the
     user asked to undo the phase. For an existing project, the response includes a refreshed
     session_id because rollback invalidates the source hashes held by the previous session.
+
+    editor_closed is ignored for phase="project_creation": that rollback removes the created
+    project instead of editing files KiCad may have open.
     """
     if phase == "project_creation":
         creation_rollback = project_creation.rollback(change_set_id, confirmed=True)
@@ -778,7 +793,9 @@ def get_routing_backend_status() -> dict[str, object]:
     """Report managed KiCadRoutingTools, Rust core, and KiCad bridge availability.
 
     Check this before planning routing: when the backend is unavailable there is no fallback.
+    Each call re-probes, so it also picks up a backend installed after the server started.
     """
+    routing_backend.rediscover()
     return pcb_routing.backend_status().model_dump(mode="json")
 
 

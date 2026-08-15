@@ -1,16 +1,19 @@
 import json
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from copperbrain.adapters.kicad_detection import detect_kicad
 from copperbrain.models import (
     ChangeStatus,
     DrcReport,
     ErcReport,
     PcbLayoutPlan,
     PlacementOperation,
+    ProjectSession,
     RectangularBoardOutline,
     ValidationReport,
 )
@@ -19,6 +22,21 @@ from copperbrain.services.pcb_layout import PcbLayoutService
 from copperbrain.services.projects import ProjectService
 
 FIXTURE = Path("tests/fixtures/kicad10_placement/placement.kicad_pcb")
+MINIMAL_PROJECT = Path("tests/fixtures/kicad10_minimal")
+
+
+@pytest.fixture
+def layout_workspace(tmp_path: Path) -> Iterator[tuple[ProjectSession, Path, Path]]:
+    """A real, opened project whose PCB has two overlapping footprints."""
+    if detect_kicad().selected_cli is None:
+        pytest.skip("KiCad CLI is not installed")
+    root = tmp_path / "project"
+    shutil.copytree(MINIMAL_PROJECT, root)
+    overlapping = FIXTURE.read_text(encoding="utf-8").replace("(at 20 10 0)", "(at 10 10 0)")
+    (root / "demo.kicad_pcb").write_text(overlapping, encoding="utf-8")
+    session = ProjectService().open_project(root)
+    assert session.pcb_file is not None
+    yield session, session.schematic_files[0], session.pcb_file
 
 
 def test_prepare_apply_and_rollback_headless_layout(
@@ -100,3 +118,32 @@ def test_prepare_apply_and_rollback_headless_layout(
     assert rolled_back.status is ChangeStatus.ROLLED_BACK
     assert board.read_bytes() == original_board
     assert rules.read_bytes() == original_rules
+
+
+def test_layout_service_defaults_match_the_standalone_contract(tmp_path: Path) -> None:
+    service = PcbLayoutService(ProjectService(), tmp_path)
+
+    assert service.publish_artifacts is True
+    assert service.require_placement_score is True
+
+
+def test_aggregate_flags_disable_publication_and_the_score_gate(tmp_path: Path) -> None:
+    service = PcbLayoutService(
+        ProjectService(), tmp_path, publish_artifacts=False, require_placement_score=False
+    )
+
+    assert service.publish_artifacts is False
+    assert service.require_placement_score is False
+
+
+def test_score_gate_is_absent_from_the_checks_when_disabled(
+    layout_workspace: tuple[ProjectSession, Path, Path],
+) -> None:
+    """A layout the aggregate will optimize afterwards must not be failed on its score."""
+    session, schematic, pcb = layout_workspace
+    service = PcbLayoutService(ProjectService(), pcb.parent, require_placement_score=False)
+
+    validation, _erc, _drc, analysis = service._validate_workspace(session, schematic, pcb)
+
+    assert analysis.score < 100
+    assert "placement_score_100" not in validation.checks
