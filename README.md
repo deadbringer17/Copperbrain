@@ -170,6 +170,11 @@ lock refusal identifies the detected project lock file and tells the caller whic
 close; `editor_closed=true` is an attestation, never a bypass. A successful rollback of an existing
 project returns a fresh `session_id` because the previous session's source hashes are obsolete.
 
+Before saving a prepared schematic, Copperbrain registers project symbol libraries and preserves
+connectivity-bearing constructs that the pinned `kicad-sch-api` cannot round-trip, including global
+and hierarchical labels and unresolved embedded symbol definitions. The change is refused if a
+guarded wire, junction, bus, or label would still be lost.
+
 Readability reports distinguish `wired`, `mixed`, `label_based`, and `empty` schematics. In
 `label_based` mode, direct pin labels and the absence of wire endpoints are intentional and do not
 reduce the score or produce a false readability failure; collision and duplicate-position checks
