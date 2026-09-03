@@ -1,10 +1,11 @@
 """Protect schematic constructs that kicad-sch-api 0.5.6 silently discards.
 
 The upstream parser has no concept of ``global_label`` or ``hierarchical_label`` and
-drops both on save. It also drops embedded ``lib_symbols`` definitions whenever the
-originating symbol library cannot be resolved. Either loss silently destroys netlist
-connectivity, so every write path re-injects the missing source blocks and then
-verifies that nothing disappeared.
+drops both on save. It also rebuilds every embedded ``lib_symbols`` definition from
+the on-disk symbol library: the entry is dropped outright when the library cannot be
+resolved, and silently reverted to the library revision when it can. Either loss
+destroys netlist connectivity or electrical intent, so every write path restores the
+source blocks and then verifies that nothing disappeared.
 """
 
 from __future__ import annotations
@@ -106,23 +107,29 @@ def _insert_before_final_paren(text: str, addition: str) -> str:
 
 
 def _restore_lib_symbols(saved: str, original: str) -> str:
-    """Re-insert symbol definitions the parser dropped for unresolved libraries."""
+    """Restore the embedded symbol cache the parser dropped or rewrote from the library.
+
+    The schematic's own ``lib_symbols`` block is what KiCad uses for connectivity and ERC,
+    so it outranks the on-disk library: a pin corrected to ``power_out`` in the schematic
+    must not silently revert to the library's ``output``. Every definition that already
+    existed is therefore re-emitted verbatim, and only definitions an operation genuinely
+    introduced are carried over from the saved block.
+    """
     original_span = _lib_symbols_span(original)
     saved_span = _lib_symbols_span(saved)
     if original_span is None or saved_span is None:
         return saved
 
-    original_entries = _lib_symbol_entries(original[original_span[0] : original_span[1]])
-    saved_block = saved[saved_span[0] : saved_span[1]]
-    missing = [
-        block
-        for name, block in original_entries.items()
-        if name not in _lib_symbol_entries(saved_block)
-    ]
-    if not missing:
-        return saved
+    original_block = original[original_span[0] : original_span[1]]
+    original_entries = _lib_symbol_entries(original_block)
+    saved_entries = _lib_symbol_entries(saved[saved_span[0] : saved_span[1]])
+    introduced = [block for name, block in saved_entries.items() if name not in original_entries]
 
-    restored_block = _insert_before_final_paren(saved_block, "\n" + "\n".join(missing) + "\n")
+    restored_block = original_block
+    if introduced:
+        restored_block = _insert_before_final_paren(
+            original_block, "\n" + "\n".join(introduced) + "\n"
+        )
     return saved[: saved_span[0]] + restored_block + saved[saved_span[1] :]
 
 

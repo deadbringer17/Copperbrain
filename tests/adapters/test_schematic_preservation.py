@@ -82,3 +82,58 @@ def test_restore_raises_when_guarded_constructs_are_still_lost(tmp_path):
         restore_dropped_constructs(path, ORIGINAL)
 
     assert excinfo.value.error.details["lost"]["wire"] == 1
+
+
+# A pin corrected to ``power_out`` in the schematic; the on-disk library still says ``output``.
+ORIGINAL_WITH_CORRECTED_PIN = """(kicad_sch
+  (lib_symbols
+    (symbol "Device:R" (pin_numbers hide))
+    (symbol "Board:MODULE"
+      (symbol "MODULE_1_1"
+        (pin power_out line (at 0 0 0) (name "3V3") (number "1"))
+      )
+    )
+  )
+  (wire (pts (xy 0 0) (xy 1 1)))
+)
+"""
+
+# What the upstream parser writes back: the definition is rebuilt from the library.
+SAVED_WITH_LIBRARY_PIN = """(kicad_sch
+  (lib_symbols
+    (symbol "Board:MODULE"
+      (symbol "MODULE_1_1"
+        (pin output line (at 0 0 0) (name "3V3") (number "1"))
+      )
+    )
+    (symbol "Device:R" (pin_numbers hide))
+  )
+  (wire (pts (xy 0 0) (xy 1 1)))
+)
+"""
+
+
+def test_restore_keeps_the_schematic_pin_type_over_the_library_revision(tmp_path):
+    # Reverting power_out to output detaches the rail's only source and breaks ERC.
+    path = _write(tmp_path, SAVED_WITH_LIBRARY_PIN)
+
+    restore_dropped_constructs(path, ORIGINAL_WITH_CORRECTED_PIN)
+
+    result = path.read_text(encoding="utf-8")
+    assert "(pin power_out line" in result
+    assert "(pin output line" not in result
+    assert set(_lib_symbol_entries(result)) == {"Device:R", "Board:MODULE"}
+
+
+def test_restore_keeps_definitions_an_operation_introduced(tmp_path):
+    saved = SAVED_WITH_LIBRARY_PIN.replace(
+        '    (symbol "Device:R" (pin_numbers hide))',
+        '    (symbol "Device:R" (pin_numbers hide))\n    (symbol "Device:C" (pin_numbers hide))',
+    )
+    path = _write(tmp_path, saved)
+
+    restore_dropped_constructs(path, ORIGINAL_WITH_CORRECTED_PIN)
+
+    result = path.read_text(encoding="utf-8")
+    assert set(_lib_symbol_entries(result)) == {"Device:R", "Device:C", "Board:MODULE"}
+    assert "(pin power_out line" in result
