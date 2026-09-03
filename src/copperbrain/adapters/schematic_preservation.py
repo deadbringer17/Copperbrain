@@ -24,6 +24,8 @@ GUARDED_KEYWORDS = ("global_label", "hierarchical_label", "wire", "junction", "b
 
 _SYMBOL_MARKER = '(symbol "'
 
+_PROPERTY_MARKER = "(property"
+
 
 def _scan_block(text: str, start: int) -> int:
     """Return the index just past the balanced s-expression starting at ``start``."""
@@ -53,22 +55,28 @@ def _scan_block(text: str, start: int) -> int:
     )
 
 
-def _find_blocks(text: str, keyword: str) -> list[str]:
-    """Return every balanced ``(keyword ...)`` block found in ``text``."""
+def _find_block_spans(text: str, keyword: str) -> list[tuple[int, int]]:
+    """Return the character span of every balanced ``(keyword ...)`` block in ``text``."""
     marker = f"({keyword}"
-    blocks: list[str] = []
+    spans: list[tuple[int, int]] = []
     index = 0
     while True:
         index = text.find(marker, index)
         if index < 0:
-            return blocks
+            return spans
         after = index + len(marker)
         if after < len(text) and (text[after].isalnum() or text[after] == "_"):
             index = after
             continue
         end = _scan_block(text, index)
-        blocks.append(text[index:end])
+        spans.append((index, end))
+        # Jumping past the block skips the nested occurrences it already contains.
         index = end
+
+
+def _find_blocks(text: str, keyword: str) -> list[str]:
+    """Return every balanced ``(keyword ...)`` block found in ``text``."""
+    return [text[start:end] for start, end in _find_block_spans(text, keyword)]
 
 
 def _lib_symbols_span(text: str) -> tuple[int, int] | None:
@@ -133,6 +141,104 @@ def _restore_lib_symbols(saved: str, original: str) -> str:
     return saved[: saved_span[0]] + restored_block + saved[saved_span[1] :]
 
 
+def _scan_quoted(text: str, start: int) -> int:
+    """Return the index just past the quoted atom that starts at ``start``."""
+    index = start + 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == '"':
+            return index + 1
+        index += 1
+    raise CopperbrainError(
+        ErrorCode.VALIDATION_FAILED,
+        "Schematic source contains an unterminated quoted string",
+    )
+
+
+def _next_quoted(text: str, position: int) -> tuple[int, int] | None:
+    """Return the span of the next quoted atom at or after ``position``."""
+    index = text.find('"', position)
+    if index < 0:
+        return None
+    return index, _scan_quoted(text, index)
+
+
+def _instance_properties(block: str) -> dict[str, tuple[int, int]]:
+    """Map each property name to the span of its raw value, quotes excluded."""
+    properties: dict[str, tuple[int, int]] = {}
+    index = 0
+    while True:
+        index = block.find(_PROPERTY_MARKER, index)
+        if index < 0:
+            return properties
+        after = index + len(_PROPERTY_MARKER)
+        if after < len(block) and (block[after].isalnum() or block[after] == "_"):
+            index = after
+            continue
+        name = _next_quoted(block, after)
+        if name is None:
+            return properties
+        value = _next_quoted(block, name[1])
+        if value is None:
+            return properties
+        properties.setdefault(block[name[0] + 1 : name[1] - 1], (value[0] + 1, value[1] - 1))
+        index = value[1]
+
+
+def _instance_reference(block: str) -> str | None:
+    """Return the reference of a component instance, or None for a library definition."""
+    if "(lib_id" not in block:
+        return None
+    span = _instance_properties(block).get("Reference")
+    return block[span[0] : span[1]] if span else None
+
+
+def _only_gained_backslashes(saved: str, original: str) -> bool:
+    """Report whether ``saved`` is ``original`` with extra escaping and nothing else."""
+    if saved == original or saved.count("\\") <= original.count("\\"):
+        return False
+    return saved.replace("\\", "") == original.replace("\\", "")
+
+
+def _restore_reescaped_properties(saved: str, original: str) -> str:
+    """Undo the escape level the serializer adds to instance properties on every save.
+
+    kicad-sch-api re-escapes a value it already read escaped, so a description holding
+    ``\\"VCC\\"`` grows one backslash per write and never converges. Only values that are
+    the original modulo backslashes are reverted, so an ``update_property`` that really
+    changed the text is left alone.
+    """
+    previous: dict[str, dict[str, str]] = {}
+    for start, end in _find_block_spans(original, "symbol"):
+        block = original[start:end]
+        reference = _instance_reference(block)
+        if reference is None:
+            continue
+        previous[reference] = {
+            name: block[span[0] : span[1]] for name, span in _instance_properties(block).items()
+        }
+    if not previous:
+        return saved
+
+    edits: list[tuple[int, int, str]] = []
+    for start, end in _find_block_spans(saved, "symbol"):
+        block = saved[start:end]
+        reference = _instance_reference(block)
+        if reference is None:
+            continue
+        for name, span in _instance_properties(block).items():
+            before = previous.get(reference, {}).get(name)
+            if before is not None and _only_gained_backslashes(block[span[0] : span[1]], before):
+                edits.append((start + span[0], start + span[1], before))
+
+    for begin, finish, replacement in sorted(edits, reverse=True):
+        saved = saved[:begin] + replacement + saved[finish:]
+    return saved
+
+
 def _counts(text: str) -> dict[str, int]:
     return {
         keyword: len(re.findall(rf"\({keyword}(?![\w_])", text)) for keyword in GUARDED_KEYWORDS
@@ -159,6 +265,7 @@ def restore_dropped_constructs(schematic_path: Path, original: str) -> dict[str,
         restored[keyword] = missing
 
     saved = _restore_lib_symbols(saved, original)
+    saved = _restore_reescaped_properties(saved, original)
     schematic_path.write_text(saved, encoding="utf-8")
 
     before, after = _counts(original), _counts(saved)

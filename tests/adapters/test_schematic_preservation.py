@@ -7,6 +7,7 @@ import pytest
 from copperbrain.adapters.schematic_preservation import (
     _find_blocks,
     _lib_symbol_entries,
+    _only_gained_backslashes,
     restore_dropped_constructs,
 )
 from copperbrain.errors import CopperbrainError
@@ -137,3 +138,59 @@ def test_restore_keeps_definitions_an_operation_introduced(tmp_path):
     result = path.read_text(encoding="utf-8")
     assert set(_lib_symbol_entries(result)) == {"Device:R", "Device:C", "Board:MODULE"}
     assert "(pin power_out line" in result
+
+
+# Spelled out rather than escaped inline: the point of these cases is the backslash count.
+BACKSLASH = chr(92)
+ESCAPED_QUOTE = BACKSLASH + '"'
+RE_ESCAPED_QUOTE = BACKSLASH * 3 + '"'
+
+# The description holds an escaped quote; the serializer escapes its backslash again.
+ORIGINAL_WITH_ESCAPED_PROPERTY = (
+    "(kicad_sch\n"
+    "  (lib_symbols\n"
+    '    (symbol "power:VCC" (pin_numbers hide))\n'
+    "  )\n"
+    "  (symbol\n"
+    '    (lib_id "power:VCC")\n'
+    '    (property "Reference" "#PWR01")\n'
+    f'    (property "Description" "creates a label named {ESCAPED_QUOTE}VCC{ESCAPED_QUOTE}")\n'
+    "  )\n"
+    "  (wire (pts (xy 0 0) (xy 1 1)))\n"
+    ")\n"
+)
+
+SAVED_WITH_DOUBLED_ESCAPES = ORIGINAL_WITH_ESCAPED_PROPERTY.replace(ESCAPED_QUOTE, RE_ESCAPED_QUOTE)
+
+
+@pytest.mark.parametrize(
+    ("saved", "original", "expected"),
+    [
+        (f"a {RE_ESCAPED_QUOTE}b", f"a {ESCAPED_QUOTE}b", True),
+        (f"a {ESCAPED_QUOTE}b", f"a {ESCAPED_QUOTE}b", False),
+        (f"a {ESCAPED_QUOTE}b", f"a {RE_ESCAPED_QUOTE}b", False),
+        ("rewritten by an operation", f"a {ESCAPED_QUOTE}b", False),
+    ],
+)
+def test_only_gained_backslashes(saved, original, expected):
+    assert _only_gained_backslashes(saved, original) is expected
+
+
+def test_restore_reverts_property_values_the_serializer_re_escaped(tmp_path):
+    path = _write(tmp_path, SAVED_WITH_DOUBLED_ESCAPES)
+
+    restore_dropped_constructs(path, ORIGINAL_WITH_ESCAPED_PROPERTY)
+
+    assert path.read_text(encoding="utf-8") == ORIGINAL_WITH_ESCAPED_PROPERTY
+
+
+def test_restore_keeps_a_property_value_an_operation_changed(tmp_path):
+    # update_property produces a genuinely different string, not a re-escaped one.
+    saved = SAVED_WITH_DOUBLED_ESCAPES.replace(
+        f'"creates a label named {RE_ESCAPED_QUOTE}VCC{RE_ESCAPED_QUOTE}"', '"bench supply rail"'
+    )
+    path = _write(tmp_path, saved)
+
+    restore_dropped_constructs(path, ORIGINAL_WITH_ESCAPED_PROPERTY)
+
+    assert '"bench supply rail"' in path.read_text(encoding="utf-8")
