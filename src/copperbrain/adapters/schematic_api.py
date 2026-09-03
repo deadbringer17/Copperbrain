@@ -10,7 +10,12 @@ import kicad_sch_api
 from kicad_sch_api.core.pin_utils import get_component_pin_info
 from kicad_sch_api.library import get_symbol_cache
 
-from copperbrain.adapters.schematic_preservation import restore_dropped_constructs
+from copperbrain.adapters.schematic_preservation import (
+    find_source_labels,
+    relocate_source_label,
+    remove_source_label,
+    restore_dropped_constructs,
+)
 from copperbrain.errors import CopperbrainError
 from copperbrain.models import ChangeOperation, ErrorCode, ValidationReport
 
@@ -105,6 +110,67 @@ def _register_project_libraries(schematic_path: Path) -> None:
             cache.add_library_path(resolved)
 
 
+#: Label edits are text surgery: see SchematicApiAdapter._apply_label_edits for why.
+_SOURCE_LABEL_KINDS = frozenset({"remove_label", "move_label"})
+
+_TOLERANCE_MM = 0.001
+
+#: Unit vector pointing away from the symbol body, keyed by the pin's outward rotation.
+_OUTWARD_DIRECTIONS: dict[float, tuple[float, float]] = {
+    0.0: (1.0, 0.0),
+    90.0: (0.0, -1.0),
+    180.0: (-1.0, 0.0),
+    270.0: (0.0, 1.0),
+}
+
+
+def _outward(pin_rotation: float) -> tuple[float, tuple[float, float]]:
+    """Return the rotation and unit vector that point away from the symbol body."""
+    rotation = (pin_rotation + 180) % 360
+    direction = _OUTWARD_DIRECTIONS.get(rotation)
+    if direction is None:
+        raise CopperbrainError(
+            ErrorCode.VALIDATION_FAILED,
+            "Only orthogonal schematic pins support automatic label placement",
+            details={"pin_rotation": pin_rotation},
+        )
+    return rotation, direction
+
+
+def _pin_anchor(schematic: Any, reference: str, pin: str) -> tuple[Any, float]:
+    """Return the connection point and rotation of one component pin."""
+    component = schematic.components.get(reference)
+    if component is None:
+        raise CopperbrainError(
+            ErrorCode.NOT_FOUND,
+            "Label operation component was not found",
+            details={"reference": reference},
+        )
+    info = get_component_pin_info(component, pin)
+    if info is None:
+        raise CopperbrainError(
+            ErrorCode.NOT_FOUND,
+            "Label operation pin was not found",
+            details={"reference": reference, "pin": pin},
+        )
+    return info
+
+
+def _same_point(point: Any, x: float, y: float) -> bool:
+    return bool(abs(point.x - x) <= _TOLERANCE_MM and abs(point.y - y) <= _TOLERANCE_MM)
+
+
+def _stub_ends(schematic: Any, position: Any) -> tuple[tuple[float, float], ...]:
+    """Return the far end of every wire that starts or ends on ``position``."""
+    ends: list[tuple[float, float]] = []
+    for wire in schematic.wires:
+        if _same_point(wire.start, position.x, position.y):
+            ends.append((wire.end.x, wire.end.y))
+        elif _same_point(wire.end, position.x, position.y):
+            ends.append((wire.start.x, wire.start.y))
+    return tuple(ends)
+
+
 class SchematicApiAdapter:
     """Apply only allowlisted semantic operations; never accepts raw S-expressions."""
 
@@ -112,16 +178,119 @@ class SchematicApiAdapter:
         _register_project_libraries(schematic_path)
         # Captured before the parser runs: it silently discards constructs it cannot model.
         original_source = schematic_path.read_text(encoding="utf-8-sig")
+        label_edits = tuple(
+            (index, operation)
+            for index, operation in enumerate(operations)
+            if operation.kind in _SOURCE_LABEL_KINDS
+        )
+        if label_edits:
+            original_source = self._apply_label_edits(schematic_path, original_source, label_edits)
+            schematic_path.write_text(original_source, encoding="utf-8")
         schematic = kicad_sch_api.load_schematic(str(schematic_path))
         for loaded_component in schematic.components.all():
             _remove_private_library_properties(loaded_component.lib_id)
         for index, operation in enumerate(operations):
+            if operation.kind in _SOURCE_LABEL_KINDS:
+                continue
             try:
                 self._apply_one(schematic, operation)
             except CopperbrainError as exc:
                 raise _with_operation_context(exc, index, operation) from exc
         schematic.save(schematic_path, preserve_format=True)
         restore_dropped_constructs(schematic_path, original_source)
+
+    def _apply_label_edits(
+        self,
+        schematic_path: Path,
+        source: str,
+        edits: tuple[tuple[int, ChangeOperation], ...],
+    ) -> str:
+        """Move or drop labels in the source text, before the parser ever sees it.
+
+        The parser cannot model ``global_label`` at all - preservation re-injects those
+        blocks from this very source - so a removal expressed against the parsed document
+        would simply reappear on save. Editing the source instead makes local and global
+        labels behave identically, and carries each block's kind, styling and uuid across
+        a move untouched. Wires are never added or removed: a moved label lands on the
+        destination pin's existing stub when it has exactly one, and on the pin itself
+        otherwise, which leaves the vacated stub behind for the editor to tidy.
+        """
+        schematic = kicad_sch_api.load_schematic(str(schematic_path))
+        for index, operation in edits:
+            try:
+                source = self._apply_label_edit(schematic, source, operation)
+            except CopperbrainError as exc:
+                raise _with_operation_context(exc, index, operation) from exc
+        return source
+
+    def _apply_label_edit(self, schematic: Any, source: str, operation: ChangeOperation) -> str:
+        parameters = operation.parameters
+        reference = _string(parameters, "reference")
+        pin = _string(parameters, "pin")
+        wanted = str(parameters["text"]) if "text" in parameters else None
+        position, _ = _pin_anchor(schematic, reference, pin)
+        anchors = ((position.x, position.y), *_stub_ends(schematic, position))
+        candidates = tuple(
+            label
+            for label in find_source_labels(source)
+            if (wanted is None or label.text == wanted)
+            and any(
+                abs(label.x - x) <= _TOLERANCE_MM and abs(label.y - y) <= _TOLERANCE_MM
+                for x, y in anchors
+            )
+        )
+        if not candidates:
+            raise CopperbrainError(
+                ErrorCode.NOT_FOUND,
+                "No label is attached to that pin, directly or through a wire stub",
+                actionable_hint=(
+                    "Confirm the pin with trace_net, and pass parameters.text when the pin "
+                    "carries more than one label."
+                ),
+                details={"reference": reference, "pin": pin, "text": wanted},
+            )
+        if len(candidates) > 1:
+            raise CopperbrainError(
+                ErrorCode.CONFLICT,
+                "Several labels are attached to that pin",
+                actionable_hint="Pass parameters.text to name the one to act on.",
+                details={
+                    "reference": reference,
+                    "pin": pin,
+                    "texts": sorted({label.text for label in candidates}),
+                },
+            )
+        label = candidates[0]
+        if operation.kind == "remove_label":
+            return remove_source_label(source, label)
+
+        destination, destination_rotation = _pin_anchor(
+            schematic,
+            _string(parameters, "to_reference"),
+            _string(parameters, "to_pin"),
+        )
+        rotation, _ = _outward(destination_rotation)
+        stubs = _stub_ends(schematic, destination)
+        target = stubs[0] if len(stubs) == 1 else (destination.x, destination.y)
+        occupied = tuple(
+            other
+            for other in find_source_labels(source)
+            if other.start != label.start
+            and abs(other.x - target[0]) <= _TOLERANCE_MM
+            and abs(other.y - target[1]) <= _TOLERANCE_MM
+        )
+        if occupied:
+            raise CopperbrainError(
+                ErrorCode.CONFLICT,
+                "The destination pin already carries a label",
+                actionable_hint="Remove or move the existing label first.",
+                details={
+                    "to_reference": parameters.get("to_reference"),
+                    "to_pin": parameters.get("to_pin"),
+                    "texts": sorted({other.text for other in occupied}),
+                },
+            )
+        return relocate_source_label(source, label, target[0], target[1], rotation)
 
     def _apply_one(self, schematic: Any, operation: ChangeOperation) -> None:
         """Apply one validated operation to an already-loaded schematic."""
@@ -256,18 +425,7 @@ class SchematicApiAdapter:
                     ErrorCode.INVALID_INPUT,
                     "Schematic label stub length must be between 2.54 and 25.4 mm",
                 )
-            outward_rotation = (pin_rotation + 180) % 360
-            direction = {
-                0.0: (1.0, 0.0),
-                90.0: (0.0, -1.0),
-                180.0: (-1.0, 0.0),
-                270.0: (0.0, 1.0),
-            }.get(outward_rotation)
-            if direction is None:
-                raise CopperbrainError(
-                    ErrorCode.VALIDATION_FAILED,
-                    "Only orthogonal schematic pins support automatic label relayout",
-                )
+            outward_rotation, direction = _outward(pin_rotation)
             end = (
                 pin_position.x + direction[0] * length,
                 pin_position.y + direction[1] * length,

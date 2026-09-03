@@ -11,6 +11,7 @@ source blocks and then verifies that nothing disappeared.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from copperbrain.errors import CopperbrainError
@@ -19,8 +20,12 @@ from copperbrain.models import ErrorCode
 #: Top-level constructs the upstream parser cannot round-trip.
 PRESERVED_KEYWORDS = ("global_label", "hierarchical_label")
 
-#: Connectivity-bearing constructs that no allowlisted operation ever removes.
+#: Connectivity-bearing constructs the parser must never drop on its own. Label edits are
+#: applied to the source before parsing, so a deliberate removal is already counted here.
 GUARDED_KEYWORDS = ("global_label", "hierarchical_label", "wire", "junction", "bus")
+
+#: Every construct that names a net, whatever its scope.
+LABEL_KEYWORDS = ("label", "global_label", "hierarchical_label")
 
 _SYMBOL_MARKER = '(symbol "'
 
@@ -237,6 +242,95 @@ def _restore_reescaped_properties(saved: str, original: str) -> str:
     for begin, finish, replacement in sorted(edits, reverse=True):
         saved = saved[:begin] + replacement + saved[finish:]
     return saved
+
+
+@dataclass(frozen=True)
+class SourceLabel:
+    """One label exactly as the schematic source spells it, with its character span."""
+
+    keyword: str
+    text: str
+    x: float
+    y: float
+    rotation: float
+    start: int
+    end: int
+
+
+def _millimetres(value: float) -> str:
+    """Format a coordinate the way KiCad writes it: no trailing zeros, no bare point."""
+    return f"{value:.4f}".rstrip("0").rstrip(".") or "0"
+
+
+def _at_spans(block: str) -> list[tuple[int, int, tuple[float, ...]]]:
+    """Return every ``(at ...)`` span inside ``block`` together with its numbers."""
+    spans: list[tuple[int, int, tuple[float, ...]]] = []
+    for start, end in _find_block_spans(block, "at"):
+        try:
+            numbers = tuple(float(atom) for atom in block[start + 3 : end - 1].split())
+        except ValueError:
+            continue
+        spans.append((start, end, numbers))
+    return spans
+
+
+def find_source_labels(text: str) -> tuple[SourceLabel, ...]:
+    """Return every label in ``text``, local and global alike, in source order."""
+    labels: list[SourceLabel] = []
+    for keyword in LABEL_KEYWORDS:
+        for start, end in _find_block_spans(text, keyword):
+            block = text[start:end]
+            name = _next_quoted(block, len(keyword) + 1)
+            positions = _at_spans(block)
+            if name is None or not positions or len(positions[0][2]) < 2:
+                continue
+            anchor = positions[0][2]
+            labels.append(
+                SourceLabel(
+                    keyword=keyword,
+                    text=block[name[0] + 1 : name[1] - 1],
+                    x=anchor[0],
+                    y=anchor[1],
+                    rotation=anchor[2] if len(anchor) > 2 else 0.0,
+                    start=start,
+                    end=end,
+                )
+            )
+    return tuple(sorted(labels, key=lambda label: label.start))
+
+
+def remove_source_label(text: str, label: SourceLabel) -> str:
+    """Drop one label block along with the indentation and newline it occupied."""
+    start, end = label.start, label.end
+    while start > 0 and text[start - 1] in " \t":
+        start -= 1
+    if text[end : end + 1] == "\n":
+        end += 1
+    return text[:start] + text[end:]
+
+
+def relocate_source_label(
+    text: str, label: SourceLabel, x: float, y: float, rotation: float
+) -> str:
+    """Move one label block, keeping its kind, styling, uuid and fields untouched.
+
+    Only the coordinates are rewritten: the anchor takes the new position outright, and
+    any follower coordinate such as a global label's intersheet reference keeps its
+    offset from the anchor.
+    """
+    block = text[label.start : label.end]
+    delta_x, delta_y = x - label.x, y - label.y
+    pieces: list[str] = []
+    cursor = 0
+    for index, (start, end, numbers) in enumerate(_at_spans(block)):
+        moved = (x, y) if index == 0 else (numbers[0] + delta_x, numbers[1] + delta_y)
+        pieces.append(block[cursor:start])
+        pieces.append(
+            f"(at {_millimetres(moved[0])} {_millimetres(moved[1])} {_millimetres(rotation)})"
+        )
+        cursor = end
+    pieces.append(block[cursor:])
+    return text[: label.start] + "".join(pieces) + text[label.end :]
 
 
 def _counts(text: str) -> dict[str, int]:

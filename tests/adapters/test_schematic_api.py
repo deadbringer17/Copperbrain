@@ -222,3 +222,181 @@ def test_failed_operation_reports_its_batch_position(tmp_path: Path) -> None:
 
     assert failure.value.error.details["operation_index"] == 1
     assert failure.value.error.details["operation_kind"] == "update_property"
+
+
+GLOBAL_LABEL_UUID = "11111111-2222-3333-4444-555555555555"
+
+
+def _capacitor_with_labels(tmp_path: Path, name: str) -> Path:
+    """A capacitor carrying a local label on pin 1 and pin 2 sitting free."""
+    schematic = tmp_path / f"{name}.kicad_sch"
+    kicad_sch_api.create_schematic(name).save(schematic)
+    SchematicApiAdapter().apply(
+        schematic,
+        (
+            ChangeOperation(
+                kind="add_component",
+                target="C1",
+                parameters={"lib_id": "Device:C", "value": "1uF", "x": 100, "y": 100},
+            ),
+            ChangeOperation(
+                kind="label",
+                target="",
+                parameters={"text": "VIN", "reference": "C1", "pin": "1"},
+            ),
+        ),
+    )
+    return schematic
+
+
+def _inject_global_label(schematic: Path, text: str, reference: str, pin: str) -> None:
+    """Write a global label straight into the source: the parser cannot create one."""
+    position = kicad_sch_api.load_schematic(str(schematic)).get_component_pin_position(
+        reference, pin
+    )
+    assert position is not None
+    block = (
+        f'\t(global_label "{text}"\n'
+        "\t\t(shape input)\n"
+        f"\t\t(at {position.x} {position.y} 0)\n"
+        "\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n"
+        "\t\t\t(justify left)\n\t\t)\n"
+        f'\t\t(uuid "{GLOBAL_LABEL_UUID}")\n'
+        '\t\t(property "Intersheetrefs" "${INTERSHEET_REFS}"\n'
+        f"\t\t\t(at {position.x + 7.7} {position.y} 0)\n"
+        "\t\t\t(hide yes)\n\t\t)\n"
+        "\t)\n"
+    )
+    source = schematic.read_text(encoding="utf-8")
+    closing = source.rfind(")")
+    schematic.write_text(source[:closing] + block + source[closing:], encoding="utf-8")
+
+
+def test_remove_label_drops_a_local_label_from_its_pin(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
+    schematic = _capacitor_with_labels(tmp_path, "removal")
+
+    SchematicApiAdapter().apply(
+        schematic,
+        (
+            ChangeOperation(
+                kind="remove_label",
+                target="",
+                parameters={"reference": "C1", "pin": "1"},
+            ),
+        ),
+    )
+
+    assert not kicad_sch_api.load_schematic(str(schematic)).labels
+
+
+def test_remove_label_drops_a_global_label_instead_of_re_injecting_it(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
+    # The parser cannot model a global label, so preservation would restore a naive removal.
+    schematic = _capacitor_with_labels(tmp_path, "global_removal")
+    _inject_global_label(schematic, "VBUS", "C1", "2")
+
+    SchematicApiAdapter().apply(
+        schematic,
+        (
+            ChangeOperation(
+                kind="remove_label",
+                target="",
+                parameters={"reference": "C1", "pin": "2"},
+            ),
+        ),
+    )
+
+    source = schematic.read_text(encoding="utf-8")
+    assert "VBUS" not in source
+    assert "global_label" not in source
+    # The untouched local label must survive the round-trip.
+    assert "VIN" in source
+
+
+def test_move_label_relocates_a_global_label_keeping_its_kind_and_uuid(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
+    schematic = _capacitor_with_labels(tmp_path, "global_move")
+    _inject_global_label(schematic, "VBUS", "C1", "2")
+    loaded = kicad_sch_api.load_schematic(str(schematic))
+    origin = loaded.get_component_pin_position("C1", "2")
+    destination = loaded.get_component_pin_position("C1", "1")
+    assert origin is not None and destination is not None
+
+    SchematicApiAdapter().apply(
+        schematic,
+        (
+            ChangeOperation(
+                kind="remove_label",
+                target="",
+                parameters={"reference": "C1", "pin": "1"},
+            ),
+            ChangeOperation(
+                kind="move_label",
+                target="",
+                parameters={
+                    "reference": "C1",
+                    "pin": "2",
+                    "to_reference": "C1",
+                    "to_pin": "1",
+                },
+            ),
+        ),
+    )
+
+    source = schematic.read_text(encoding="utf-8")
+    assert source.count("(global_label") == 1
+    assert GLOBAL_LABEL_UUID in source
+    assert f"(at {destination.x:g} {destination.y:g}" in source
+    assert f"(at {origin.x:g} {origin.y:g} 0)" not in source
+
+
+def test_move_label_refuses_a_destination_pin_that_already_has_one(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
+    schematic = _capacitor_with_labels(tmp_path, "occupied")
+    _inject_global_label(schematic, "VBUS", "C1", "2")
+
+    with pytest.raises(CopperbrainError) as failure:
+        SchematicApiAdapter().apply(
+            schematic,
+            (
+                ChangeOperation(
+                    kind="move_label",
+                    target="",
+                    parameters={
+                        "reference": "C1",
+                        "pin": "2",
+                        "to_reference": "C1",
+                        "to_pin": "1",
+                    },
+                ),
+            ),
+        )
+
+    assert failure.value.error.details["texts"] == ["VIN"]
+
+
+def test_remove_label_reports_a_pin_that_carries_no_label(
+    tmp_path: Path, kicad_symbol_libraries: None
+) -> None:
+    schematic = _capacitor_with_labels(tmp_path, "bare")
+
+    with pytest.raises(CopperbrainError) as failure:
+        SchematicApiAdapter().apply(
+            schematic,
+            (
+                ChangeOperation(kind="set_paper_size", target="", parameters={"paper": "A3"}),
+                ChangeOperation(
+                    kind="remove_label",
+                    target="",
+                    parameters={"reference": "C1", "pin": "2"},
+                ),
+            ),
+        )
+
+    assert failure.value.error.details["operation_index"] == 1
+    assert failure.value.error.details["operation_kind"] == "remove_label"

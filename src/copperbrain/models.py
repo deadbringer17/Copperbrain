@@ -216,6 +216,11 @@ class ChangeOperation(FrozenModel):
             {"reference", "pin", "text", "stub_length_mm"},
             {"reference", "pin", "text", "stub_length_mm"},
         ),
+        "remove_label": ({"reference", "pin"}, {"reference", "pin", "text"}),
+        "move_label": (
+            {"reference", "pin", "to_reference", "to_pin"},
+            {"reference", "pin", "to_reference", "to_pin", "text"},
+        ),
     }
     NUMERIC_PARAMETERS: ClassVar[set[str]] = {
         "x",
@@ -250,6 +255,8 @@ class ChangeOperation(FrozenModel):
         "label": "ignored; pass an empty string",
         "no_connect": "ignored; the pin comes from parameters.reference and parameters.pin",
         "set_paper_size": "ignored; pass an empty string",
+        "remove_label": "ignored; the pin comes from parameters.reference and parameters.pin",
+        "move_label": "ignored; the source pin comes from parameters.reference and parameters.pin",
     }
     kind: Literal[
         "add_component",
@@ -261,6 +268,8 @@ class ChangeOperation(FrozenModel):
         "set_paper_size",
         "move_component",
         "relayout_pin_label",
+        "remove_label",
+        "move_label",
     ]
     target: str
     parameters: dict[str, str | int | float | bool] = Field(
