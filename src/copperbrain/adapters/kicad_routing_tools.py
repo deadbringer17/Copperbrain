@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import re
 import signal
@@ -89,11 +90,19 @@ def _kicad_python() -> Path | None:
 
 
 def _dependencies_available() -> tuple[bool, str | None]:
+    """Look up the router runtime packages without executing them.
+
+    Only route.py needs numpy, scipy and shapely, and it runs in its own subprocess. Importing
+    them here would instead execute inside the MCP worker thread serving the status tool, where
+    loading their extension DLLs from a slow or network path blocks the whole call.
+    """
     missing: list[str] = []
     for module in ("numpy", "scipy", "shapely"):
         try:
-            __import__(module)
-        except ImportError:
+            found = importlib.util.find_spec(module) is not None
+        except (ImportError, ValueError):
+            found = False
+        if not found:
             missing.append(module)
     return (not missing, f"Missing Python packages: {', '.join(missing)}" if missing else None)
 

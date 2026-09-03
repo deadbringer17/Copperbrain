@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 
 import pytest
@@ -233,3 +235,47 @@ def test_output_stall_watchdog_terminates_router_process(tmp_path: Path) -> None
         )
 
     assert caught.value.error.details["watchdog"] == "output_stall_budget_exceeded"
+
+
+def test_dependency_probe_does_not_execute_router_runtime_packages() -> None:
+    """Status runs in an MCP worker thread: executing numpy there stalls the whole tool call."""
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from copperbrain.adapters.kicad_routing_tools import _dependencies_available\n"
+            "available, reason = _dependencies_available()\n"
+            "loaded = [name for name in ('numpy', 'scipy', 'shapely') if name in sys.modules]\n"
+            "print(available, loaded)\n",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=300,
+    )
+
+    assert probe.stdout.strip() == "True []"
+
+
+def test_status_reports_missing_router_runtime_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = _runtime(tmp_path)
+    real_find_spec = importlib.util.find_spec
+
+    def missing_scipy(name: str, package: str | None = None) -> ModuleSpec | None:
+        return None if name == "scipy" else real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", missing_scipy)
+    adapter = KiCadRoutingToolsAdapter(
+        runtime_root=runtime,
+        python_path=Path(sys.executable),
+        kicad_python_path=Path(sys.executable),
+    )
+
+    status = adapter.status()
+
+    assert not status.available
+    assert status.reason is not None
+    assert "scipy" in status.reason
