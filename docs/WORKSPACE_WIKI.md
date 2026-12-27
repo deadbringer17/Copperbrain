@@ -4,6 +4,25 @@ This wiki is the concise navigation map for the Copperbrain repository. Update i
 
 For product scope and public contracts, read [`README.md`](../README.md). For agent operating rules, read [`AGENTS.md`](../AGENTS.md).
 
+## Engineering suite
+
+- `docs/ENGINEERING.md` and `docs/examples/` describe the MCP/CLI contracts and synthetic payloads.
+- `src/copperbrain/review.py` is the stdlib ERC/DRC/BOM reader. `skills/pcb-review/` holds
+  standalone instructions and synthetic golden files. `scripts/build_review.py` and
+  `scripts/verify_review.py` implement the isolated ZIP workflow in `.github/workflows/review.yml`.
+  See `tests/test_offline_review.py`. Preserve LF for golden hashes via `.gitattributes`.
+- `src/copperbrain/services/intent.py` maps requirements and logical blocks to typed schematic
+  operations. `services/evidence.py` checks process limits and timestamped price tiers.
+  `services/engineering.py` stages immutable inputs, runs `adapters/engineering.py` recipes,
+  records validation metrics, compares revisions and publishes under `copperbrain-output/engineering`.
+  The `models.py` connectivity operation discriminator includes engineering reviews.
+- `src/copperbrain/adapters/project_scaffold.py` and `services/project_creation.py` build and
+  validate optional child sheets. `adapters/schematic_api.py` binds hierarchical instances.
+  `services/changes.py` keeps child-only targets and root-level ERC/PDF through the existing gate.
+- `src/copperbrain/cli.py` dispatches plan and engineering tasks. `server.py` adds session-bound
+  MCP tools. See `tests/test_engineering.py`, `tests/test_server.py` and
+  `tests/integration/test_block_preview.py` for service, schema and preview checks.
+
 ## Repository Map
 
 | Path | Responsibility | Change here when |

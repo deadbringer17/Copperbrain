@@ -174,7 +174,13 @@ def _stub_ends(schematic: Any, position: Any) -> tuple[tuple[float, float], ...]
 class SchematicApiAdapter:
     """Apply only allowlisted semantic operations; never accepts raw S-expressions."""
 
-    def apply(self, schematic_path: Path, operations: tuple[ChangeOperation, ...]) -> None:
+    def apply(
+        self,
+        schematic_path: Path,
+        operations: tuple[ChangeOperation, ...],
+        *,
+        parent_sheet: Path | None = None,
+    ) -> None:
         _register_project_libraries(schematic_path)
         # Captured before the parser runs: it silently discards constructs it cannot model.
         original_source = schematic_path.read_text(encoding="utf-8-sig")
@@ -187,6 +193,15 @@ class SchematicApiAdapter:
             original_source = self._apply_label_edits(schematic_path, original_source, label_edits)
             schematic_path.write_text(original_source, encoding="utf-8")
         schematic = kicad_sch_api.load_schematic(str(schematic_path))
+        if parent_sheet is not None:
+            parent = kicad_sch_api.load_schematic(str(parent_sheet))
+            children = parent.sheets.get_sheet_hierarchy()["root"]["children"]
+            matches = [c for c in children if c["filename"] == schematic_path.name]
+            if len(matches) != 1 or not parent.uuid or not matches[0].get("uuid"):
+                raise CopperbrainError(
+                    ErrorCode.INVALID_INPUT, "Expected one direct sheet instance"
+                )
+            schematic.set_hierarchy_context(parent.uuid, matches[0]["uuid"])
         for loaded_component in schematic.components.all():
             _remove_private_library_properties(loaded_component.lib_id)
         for index, operation in enumerate(operations):

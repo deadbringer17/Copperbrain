@@ -1,0 +1,36 @@
+{
+  "template": "divider",
+  "parts": {
+    "upper": {
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "datasheet": "Synthetic demo only",
+      "value": "10k",
+      "y": 100,
+      "reference": "R1",
+      "x": 100,
+      "pins": {
+        "IN": "1",
+        "OUT": "2"
+      }
+    },
+    "lower": {
+      "lib_id": "Device:R",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "datasheet": "Synthetic demo only",
+      "value": "10k",
+      "y": 100,
+      "reference": "R2",
+      "x": 130,
+      "pins": {
+        "OUT": "1",
+        "GND": "2"
+      }
+    }
+  },
+  "signals": {
+    "IN": "INPUT",
+    "OUT": "MID",
+    "GND": "RETURN"
+  }
+}

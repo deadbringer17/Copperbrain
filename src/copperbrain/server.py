@@ -44,6 +44,7 @@ from copperbrain.models import (
     RoutingRequest,
     SymbolScaffoldRequest,
 )
+from copperbrain.services import engineering, evidence, intent
 from copperbrain.services.assets import AssetService
 from copperbrain.services.bom import enrich_bom, export_bom
 from copperbrain.services.bom import estimate_bom_cost as estimate_bom
@@ -58,7 +59,7 @@ from copperbrain.services.pcb_phase import PcbPhaseService
 from copperbrain.services.pcb_routing import PcbRoutingService
 from copperbrain.services.pcb_rules import PcbRuleService
 from copperbrain.services.project_creation import ProjectCreationService
-from copperbrain.services.projects import ProjectService
+from copperbrain.services.projects import ProjectService, aggregate_hash
 from copperbrain.services.sourcing import (
     CatalogCache,
     SourcingService,
@@ -1294,6 +1295,188 @@ def suggest_bom_substitutions(
         "truncated": len(sourced) > limit,
         "catalog_failures": failures,
     }
+
+
+@tool(title="Create design specification")
+def create_design_spec(session_id: str, spec: intent.Spec) -> dict[str, object]:
+    """Save explicit requirements as JSON-compatible YAML below project outputs."""
+    return {"file": str(intent.save(projects.get_session(session_id), spec)), **intent.plan(spec)}
+
+
+@tool(title="Check design constraints", read_only=True, idempotent=True)
+def validate_design_spec(spec: intent.Spec) -> dict[str, object]:
+    """Check declared power budgets, duplicate IDs, pin conflicts and gaps."""
+    return intent.validate(spec)
+
+
+@tool(title="Plan design", read_only=True, idempotent=True)
+def generate_design_plan(spec: intent.Spec) -> dict[str, object]:
+    """Group requirements by component and plan gated engineering stages."""
+    return intent.plan(spec)
+
+
+@tool(title="Trace requirements", read_only=True, idempotent=True)
+def check_requirements(session_id: str, spec: intent.Spec) -> dict[str, object]:
+    """Compare explicit requirements with netlist evidence and physical placement."""
+    session = projects.get_session(session_id)
+    engineering.current(session)
+    result = engineering.trace(
+        spec,
+        projects.summary(session_id),
+        session.pcb_file,
+        aggregate_hash(session.hashes),
+    )
+    engineering.current(session)
+    return result
+
+
+@tool(title="List circuit templates", read_only=True, idempotent=True)
+def list_circuit_blocks() -> dict[str, object]:
+    """List logical ports only. All templates require engineering review and explicit parts."""
+    return {"templates": intent.BLOCKS, "qualification": "unverified logical fragments"}
+
+
+@tool(title="Prepare a circuit block preview")
+def prepare_circuit_block(
+    session_id: str, block: intent.Block, sheet: str | None = None
+) -> dict[str, object]:
+    """Stage selected parts and pin labels through the standard schematic workflow."""
+    return _schematic_change_response(
+        changes.prepare(session_id, tuple(intent.operations(block)), sheet=sheet), "summary"
+    )
+
+
+def _engineering(session_id: str, task: str, variant: str = "") -> dict[str, Any]:
+    return engineering.run(
+        projects.get_session(session_id), settings.data_dir, task, variant=variant
+    )
+
+
+@tool(title="Review project")
+def run_engineering_review(
+    session_id: str,
+    variant: str = "",
+    spec: intent.Spec | None = None,
+    profile: evidence.Profile | None = None,
+) -> dict[str, object]:
+    """Publish ERC, DRC, parity, BOM, statistics and a manual checklist."""
+    result = engineering.run(
+        projects.get_session(session_id),
+        settings.data_dir,
+        "review",
+        variant=variant,
+        spec=spec,
+        profile=profile,
+    )
+    return {
+        k: v
+        for k, v in result.items()
+        if k not in {"nets", "observations", "bom", "parity", "geometry"}
+    }
+
+
+@tool(title="Check schematic parity")
+def check_schematic_parity(session_id: str) -> dict[str, object]:
+    """Export a new review and isolate KiCad schematic parity observations."""
+    result = _engineering(session_id, "review")
+    return {k: result[k] for k in ("directory", "valid_inputs", "parity", "missing_evidence")}
+
+
+@tool(title="Audit BOM")
+def audit_bom(session_id: str, pricing: evidence.Pricing | None = None) -> dict[str, object]:
+    """Export a fresh BOM and inspect identifiers and netlist differences offline."""
+    result = _engineering(session_id, "review")
+    audit = {
+        k: result[k] for k in ("directory", "bom", "bom_netlist_difference", "missing_evidence")
+    }
+    if pricing:
+        engineering.check(result["bom"]["complete"], "Incomplete BOM")
+        audit["component_cost"] = evidence.estimate(result["bom"]["parts"], pricing)
+    return audit
+
+
+@tool(title="Get board statistics")
+def get_board_statistics(
+    session_id: str, profile: evidence.Profile | None = None
+) -> dict[str, object]:
+    """Publish native KiCad board metrics with original units."""
+    result = _engineering(session_id, "stats")
+    if profile:
+        result["fabrication"] = evidence.fabrication(
+            profile, result["statistics"], result["geometry"]
+        )
+    result.pop("geometry")
+    return result
+
+
+@tool(title="Render board")
+def render_board(session_id: str) -> dict[str, object]:
+    """Render top, bottom and isometric PNG images."""
+    return _engineering(session_id, "render")
+
+
+@tool(title="Inspect board layers")
+def inspect_board_layers(session_id: str) -> dict[str, object]:
+    """Publish individual copper, mask, silk and outline SVGs."""
+    return _engineering(session_id, "layers")
+
+
+@tool(title="Generate project documentation")
+def generate_project_documentation(session_id: str) -> dict[str, object]:
+    """Publish review, PDFs, renders and layer views from one snapshot."""
+    result = _engineering(session_id, "documentation")
+    return {
+        k: v
+        for k, v in result.items()
+        if k not in {"nets", "observations", "bom", "parity", "geometry"}
+    }
+
+
+@tool(title="Compare design revisions")
+def compare_revisions(
+    before_session_id: str, after_session_id: str, pricing: evidence.Pricing | None = None
+) -> dict[str, object]:
+    """Compare two saved projects with matching names using fresh exports."""
+    return engineering.compare(
+        projects.get_session(before_session_id),
+        projects.get_session(after_session_id),
+        settings.data_dir,
+        pricing=pricing,
+    )
+
+
+@tool(title="Prepare manufacturing package")
+def prepare_manufacturing_package(
+    session_id: str,
+    source_digest: str,
+    export_authorized: bool = False,
+    spec: intent.Spec | None = None,
+    variant: str = "",
+    package: Literal["production", "exchange"] = "production",
+    profile: evidence.Profile | None = None,
+) -> dict[str, object]:
+    """Require explicit approval of reviewed sources. Export locally without ordering."""
+    result = engineering.run(
+        projects.get_session(session_id),
+        settings.data_dir,
+        package,
+        confirmed=export_authorized,
+        approval=source_digest,
+        spec=spec,
+        variant=variant,
+        profile=profile,
+    )
+    return {
+        k: v
+        for k, v in result.items()
+        if k not in {"nets", "observations", "bom", "parity", "geometry"}
+    }
+
+
+@tool(title="Verify manufacturing package", read_only=True, idempotent=True)
+def validate_manufacturing_package(session_id: str, run_id: str) -> dict[str, object]:
+    """Check production file integrity and placement consistency against current sources."""
+    return engineering.validate_package(projects.get_session(session_id), run_id)
 
 
 def main() -> None:

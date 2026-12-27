@@ -1,0 +1,33 @@
+{
+  "name": "Controller example",
+  "revision": "A",
+  "brief": "Check the selected controller supply pin against the schematic.",
+  "requirements": [
+    {
+      "id": "PWR-1",
+      "kind": "connection",
+      "description": "Controller supply",
+      "reference": "U1",
+      "pin": "1",
+      "net": "VCC"
+    },
+    {
+      "id": "EMC-1",
+      "kind": "manual",
+      "description": "Review immunity test evidence"
+    }
+  ],
+  "rails": [
+    {
+      "name": "VCC",
+      "volts": 3.3,
+      "capacity_ma": 500,
+      "loads_ma": {
+        "U1": 120
+      }
+    }
+  ],
+  "interfaces": [
+    "UART"
+  ]
+}

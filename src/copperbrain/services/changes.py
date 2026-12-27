@@ -185,11 +185,12 @@ class ChangeService:
         temporary_schematic: Path,
         *,
         readability_required: bool = False,
+        project_schematic: Path | None = None,
     ) -> tuple[ValidationReport, SchematicReadabilityReport]:
         parser_report = self.adapter.validate(temporary_schematic)
         readability = self.readability_analyzer(temporary_schematic)
         before = self.erc_runner(session.root_schematic)
-        after = self.erc_runner(temporary_schematic)
+        after = self.erc_runner(project_schematic or temporary_schematic)
 
         def blocking(violation: object) -> bool:
             severity = getattr(violation, "severity", None)
@@ -246,6 +247,8 @@ class ChangeService:
         self,
         session_id: str,
         operations: tuple[ChangeOperation, ...],
+        *,
+        sheet: str | None = None,
     ) -> ChangeSet:
         """Apply semantic operations only to a private workspace and validate them."""
         if not operations:
@@ -266,9 +269,23 @@ class ChangeService:
             workspace,
             ignore=PROJECT_COPY_IGNORE,
         )
-        relative_schematic = session.root_schematic.relative_to(session.root)
-        temporary_schematic = workspace / relative_schematic
-        self.adapter.apply(temporary_schematic, operations)
+        root_sheet = workspace / session.root_schematic.relative_to(session.root)
+        selected = session.root_schematic
+        if sheet is not None:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", sheet):
+                raise CopperbrainError(ErrorCode.INVALID_INPUT, "Invalid child sheet name")
+            selected = session.root / f"{sheet}.kicad_sch"
+            if (
+                selected not in session.schematic_files
+                or selected == session.root_schematic
+                or selected.resolve() != selected
+            ):
+                raise CopperbrainError(ErrorCode.INVALID_INPUT, "Unknown child sheet")
+        temporary_schematic = workspace / selected.relative_to(session.root)
+        if sheet is None:
+            self.adapter.apply(temporary_schematic, operations)
+        else:
+            self.adapter.apply(temporary_schematic, operations, parent_sheet=root_sheet)
         readability_required = any(
             operation.kind in {"move_component", "relayout_pin_label"} for operation in operations
         )
@@ -276,8 +293,9 @@ class ChangeService:
             session,
             temporary_schematic,
             readability_required=readability_required,
+            project_schematic=root_sheet,
         )
-        self.pdf_exporter(temporary_schematic, workspace / "Copperbrain-preview.pdf")
+        self.pdf_exporter(root_sheet, workspace / "Copperbrain-preview.pdf")
         preview_directory = publish_preview(workspace, session.root, identifier, phase="schematic")
         semantic_diff = tuple(
             f"{operation.kind}: {operation.target} ({', '.join(sorted(operation.parameters))})"
@@ -293,7 +311,7 @@ class ChangeService:
             session_id=session.id,
             project_hash=aggregate_hash(current),
             operations=operations,
-            affected_files=(session.root_schematic,),
+            affected_files=(selected,),
             source_hashes=current,
             semantic_diff=semantic_diff,
             risks=risks,
@@ -314,7 +332,8 @@ class ChangeService:
         relative = session.root_schematic.relative_to(session.root)
         validation, readability = self._validate_workspace(
             session,
-            prepared.workspace / relative,
+            prepared.workspace / prepared.change_set.affected_files[0].relative_to(session.root),
+            project_schematic=prepared.workspace / relative,
             readability_required=any(
                 operation.kind in {"move_component", "relayout_pin_label"}
                 for operation in prepared.change_set.operations

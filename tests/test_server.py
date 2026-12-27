@@ -31,6 +31,11 @@ from copperbrain.server import _resolve_asset, mcp
 Result = TypeVar("Result")
 
 READ_ONLY_TOOLS = {
+    "check_requirements",
+    "validate_design_spec",
+    "generate_design_plan",
+    "list_circuit_blocks",
+    "validate_manufacturing_package",
     "analyze_pcb_constraints",
     "analyze_placement",
     "analyze_schematic",
@@ -95,6 +100,22 @@ def part(lcsc: str = "C1") -> ComponentCandidate:
 def test_server_exposes_complete_mvp_contract() -> None:
     names = set(mcp._tool_manager._tools)
     assert names == {
+        "check_requirements",
+        "validate_design_spec",
+        "generate_design_plan",
+        "list_circuit_blocks",
+        "validate_manufacturing_package",
+        "create_design_spec",
+        "prepare_circuit_block",
+        "run_engineering_review",
+        "check_schematic_parity",
+        "audit_bom",
+        "get_board_statistics",
+        "render_board",
+        "inspect_board_layers",
+        "generate_project_documentation",
+        "compare_revisions",
+        "prepare_manufacturing_package",
         "accept_schematic",
         "accept_design_rules",
         "prepare_pcb_acceptance",

@@ -1,0 +1,4 @@
+Refs,Value,Footprint,Qty,DNP,MPN,LCSC
+U1,"Regulator, 3V3",Demo:Package,1,,,
+"R1,R2",10k,Demo:R,2,,R10K,
+D1,LED,Demo:LED,1,DNP,,

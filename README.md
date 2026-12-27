@@ -7,6 +7,16 @@ component-only BOM estimates.
 See this README for scope and public contracts, `docs/INSTALLATION.md` for setup, and
 `docs/DEMO.md` for the reproducible reference flow.
 
+## Engineering suite
+
+Start with the [engineering guide](docs/ENGINEERING.md) for design requirements,
+schematic fragments, review, comparison and controlled local exports. Run
+`uv run copperbrain plan docs/examples/design-spec.json` without a board, or
+`uv run copperbrain engineering review path/to/design.kicad_pro` on a saved project.
+The independent [offline review skill](skills/pcb-review/SKILL.md) needs Python 3.11+
+and three user-provided exports. Build it with `python scripts/build_review.py`.
+Use `python scripts/verify_review.py` to test the extracted ZIP.
+
 ## Installation
 
 Requires Windows, Python 3.11 or newer, `uv`, and KiCad 10.x (`kicad-cli.exe` is discovered
@@ -139,7 +149,7 @@ preview under `<new-project>/copperbrain-output/previews/schematic/`.
 
 For an opened KiCad project, Copperbrain writes every deliverable artifact below
 `<project>/copperbrain-output/`: at most the stable `schematic`, `design-rules`, and `pcb` previews
-under `previews/`, plus BOM exports under `bom/`. Private mutation workspaces, caches, and rollback
+under `previews/`, plus BOM exports under `bom/` and versioned engineering artifacts under `engineering/`. Private mutation workspaces, caches, and rollback
 snapshots are not placed in the project.
 
 ## Project analysis via MCP
