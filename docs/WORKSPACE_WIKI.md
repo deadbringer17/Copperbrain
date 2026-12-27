@@ -10,7 +10,7 @@ For product scope and public contracts, read [`README.md`](../README.md). For ag
 - `src/copperbrain/review.py` is the stdlib ERC/DRC/BOM reader. `skills/pcb-review/` holds
   standalone instructions and synthetic golden files. `scripts/build_review.py` and
   `scripts/verify_review.py` implement the isolated ZIP workflow in `.github/workflows/review.yml`.
-  See `tests/test_offline_review.py`. Preserve LF for golden hashes via `.gitattributes`.
+  See `tests/test_offline_review.py` for provenance checks. `docs/REVIEW_DISTRIBUTION.md` tracks marketplace licensing and delivery questions. Preserve LF for golden hashes via `.gitattributes`.
 - `src/copperbrain/services/intent.py` maps requirements and logical blocks to typed schematic
   operations. `services/evidence.py` checks process limits and timestamped price tiers.
   `services/engineering.py` stages immutable inputs, runs `adapters/engineering.py` recipes,

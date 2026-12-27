@@ -1,6 +1,7 @@
 """Run the actual ZIP in isolation on Windows and Linux."""
 
 import hashlib
+import json
 import subprocess
 import sys
 import tempfile
@@ -30,24 +31,34 @@ def verify(package: Path) -> None:
             return {f: hashlib.sha256((root / f).read_bytes()).hexdigest() for f in expected}
 
         before = hashes()
-        subprocess.run(
-            [
-                sys.executable,
-                "-ISB",
-                "scripts/review.py",
-                "--erc",
-                "examples/erc.json",
-                "--drc",
-                "examples/drc.json",
-                "--bom",
-                "examples/bom.csv",
-                "--output",
-                "out",
-            ],
-            cwd=root,
-            check=True,
-            timeout=20,
-        )
+        command = [
+            sys.executable,
+            "-ISB",
+            "scripts/review.py",
+            "--erc",
+            "examples/erc.json",
+            "--drc",
+            "examples/drc.json",
+            "--bom",
+            "examples/bom.csv",
+            "--output",
+        ]
+        for folder, options in (
+            ("out", []),
+            ("declared", ["--declare", "sample", "A"]),
+            ("verified", ["--manifest", "declared/exports.manifest.json"]),
+        ):
+            subprocess.run([*command, folder, *options], cwd=root, check=True, timeout=20)
+        declared = json.loads((root / "declared/review.json").read_bytes())
+        if (
+            declared["missing_evidence"]
+            or declared["status"] != "blocked"
+            or declared["declared_provenance"]["revision"] != "A"
+        ):
+            raise ValueError("unexpected declared review")
+        for file in ("review.md", "review.json"):
+            if (root / "declared" / file).read_bytes() != (root / "verified" / file).read_bytes():
+                raise ValueError("manifest replay differs")
         if hashes() != before:
             raise ValueError("source changed")
         for file in ("review.md", "review.json"):

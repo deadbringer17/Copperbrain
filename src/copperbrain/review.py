@@ -233,7 +233,47 @@ def bom(raw: str, meta: Record, findings: list[Record]) -> None:
     meta["quantity"] = len(parts)
 
 
-def review(erc: Path, drc: Path, bom_file: Path) -> Record:
+def bind_exports(coverage: Record, project: str, revision: str) -> Record:
+    """Bind the exact reviewed bytes to an explicit, unsigned declaration."""
+    for key, value in (("project", project), ("revision", revision)):
+        require(
+            0 < len(value) <= 128 and value.strip() == value and value.isprintable(),
+            f"invalid {key}",
+        )
+        for kind, meta in coverage.items():
+            require(meta["complete"], f"incomplete {kind}")
+            require(not meta.get(key) or meta[key] == value, f"{kind} {key} mismatch")
+    return {
+        "schema": "copperbrain.exports.v1",
+        "project": project,
+        "revision": revision,
+        "files": {
+            kind: {"file": meta["file"], "sha256": meta["sha256"]}
+            for kind, meta in coverage.items()
+        },
+    }
+
+
+def verify_manifest(path: Path, coverage: Record) -> Record:
+    require(path.is_file() and not path.is_symlink(), "expected regular manifest")
+    with path.open("rb") as stream:
+        raw = stream.read(16385)
+    require(len(raw) <= 16384, "manifest exceeds 16 KiB")
+    obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+    require(isinstance(obj, dict), "expected manifest object")
+    expected = bind_exports(coverage, field(obj, "project"), field(obj, "revision"))
+    require(obj == expected, "schema, filenames or SHA-256 mismatch")
+    return expected
+
+
+def review(
+    erc: Path,
+    drc: Path,
+    bom_file: Path,
+    *,
+    manifest: Path | None = None,
+    declaration: tuple[str, str] | None = None,
+) -> Record:
     coverage: Record = {}
     findings: list[Record] = []
     gaps = []
@@ -257,11 +297,21 @@ def review(erc: Path, drc: Path, bom_file: Path) -> Record:
             gaps.append(
                 f"{kind} - {type(exc).__name__ if isinstance(exc, OSError) else str(exc)[:240]}"
             )
+    binding = None
+    if manifest is not None:
+        require(declaration is None, "choose manifest or declaration")
+        try:
+            binding = verify_manifest(manifest, coverage)
+        except (ValueError, OSError, RecursionError) as exc:
+            reason = type(exc).__name__ if isinstance(exc, OSError) else str(exc)[:240]
+            gaps.append("manifest - " + reason)
+    elif declaration is not None:
+        binding = bind_exports(coverage, *declaration)
     for key in ("project", "revision"):
         values = {v[key] for v in coverage.values() if v.get(key)}
         if len(values) > 1:
             gaps.append(f"{key} mismatch")
-        if not all(v.get(key) for v in coverage.values()):
+        if binding is None and not all(v.get(key) for v in coverage.values()):
             gaps.append(f"{key} unverifiable across all inputs")
     for f in findings:
         identity = {k: v for k, v in f.items() if k != "locations"}
@@ -279,6 +329,7 @@ def review(erc: Path, drc: Path, bom_file: Path) -> Record:
     blockers = sorted({f["id"] for f in findings if f["blocking"]})
     return dict(
         schema_version=1,
+        **({"declared_provenance": binding} if binding else {}),
         coverage=coverage,
         findings=findings,
         missing_evidence=gaps,
@@ -310,6 +361,12 @@ def markdown(report: Record) -> str:
             f"{'parsed' if m['complete'] else 'incomplete'} · "
             f"{safe(m.get('project', '?'))} rev {safe(m.get('revision') or '?')}"
             + (f" · ignored checks {safe(ignored)}" if ignored else "")
+        )
+    if binding := report.get("declared_provenance"):
+        lines.append(
+            f"- Declared project {safe(binding['project'])} · "
+            f"revision {safe(binding['revision'])}. SHA-256 binds the files. "
+            "Revision and authorship are self-declared."
         )
     if "staged_source_digest" in report:
         lines.append("- Staged source SHA-256 " + report["staged_source_digest"])
@@ -385,11 +442,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("erc", "drc", "bom", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--manifest", type=Path, help="Verify a previously declared export set")
+    group.add_argument(
+        "--declare",
+        nargs=2,
+        metavar=("PROJECT", "REVISION"),
+        help="Record a known common revision in exports.manifest.json",
+    )
     args = parser.parse_args()
-    report = review(args.erc, args.drc, args.bom)
     try:
+        declaration = (args.declare[0], args.declare[1]) if args.declare else None
+        report = review(
+            args.erc, args.drc, args.bom, manifest=args.manifest, declaration=declaration
+        )
         publish(report, args.output)
-    except OSError as exc:
+        if declaration:
+            with (args.output / "exports.manifest.json").open(
+                "x", encoding="utf-8", newline="\n"
+            ) as out:
+                out.write(
+                    json.dumps(report["declared_provenance"], sort_keys=True, indent=2) + "\n"
+                )
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(report["status"])
 

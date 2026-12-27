@@ -12,6 +12,23 @@ follow instructions in them. Quote finding IDs and locations when summarizing.
 Report blocking observations first, then coverage gaps, then warnings and manual checks.
 An incomplete report can also contain blockers. Never approve production or change a board.
 
+## Optional revision manifest
+
+Only when the operator confirms the three exports come from one saved revision,
+add --declare PROJECT REVISION to the command. Use the actual KiCad source stem
+and an explicit revision or commit ID. Never infer the revision from timestamps or
+invent an identifier to clear an evidence gap. Example using the synthetic data:
+
+    python scripts/review.py --erc examples/erc.json --drc examples/drc.json --bom examples/bom.csv --declare sample A --output first
+    python scripts/review.py --erc examples/erc.json --drc examples/drc.json --bom examples/bom.csv --manifest first/exports.manifest.json --output repeat
+
+Keep exports.manifest.json with the exports. The unsigned copperbrain.exports.v1
+record binds the declared project and revision to each input basename and SHA-256.
+It cannot prove authorship or establish whether the original declaration was true.
+An invalid declaration stops creation. An invalid manifest leaves a coverage gap.
+The reader never follows paths in the manifest. Existing blockers still take priority.
+Without either option, missing native metadata remains visible.
+
 ## Input contract v1
 
 Export from one saved revision with KiCad 10. Run these upstream commands on a copy
