@@ -1,0 +1,21 @@
+{
+  "quantities": [
+    1,
+    10,
+    100,
+    1000
+  ],
+  "quotes": [
+    {
+      "mpn": "R10K",
+      "source": "Synthetic example only",
+      "currency": "EUR",
+      "stock": 500,
+      "retrieved_at": "2026-01-01T00:00:00Z",
+      "prices": {
+        "1": "0.02",
+        "100": "0.01"
+      }
+    }
+  ]
+}

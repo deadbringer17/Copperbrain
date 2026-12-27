@@ -1,0 +1,187 @@
+{
+  "blocking": [
+    "DRC-17675f6fa2359275",
+    "DRC-c8b2cd99e4c4f79a",
+    "ERC-9d651fbfe0b26376"
+  ],
+  "coverage": {
+    "bom": {
+      "complete": true,
+      "excluded": [
+        "D1"
+      ],
+      "file": "bom.csv",
+      "parts": [
+        {
+          "Footprint": "Demo:Package",
+          "LCSC": "",
+          "MPN": "",
+          "Value": "Regulator, 3V3",
+          "excluded": false,
+          "ref": "U1"
+        },
+        {
+          "Footprint": "Demo:R",
+          "LCSC": "",
+          "MPN": "R10K",
+          "Value": "10k",
+          "excluded": false,
+          "ref": "R1"
+        },
+        {
+          "Footprint": "Demo:R",
+          "LCSC": "",
+          "MPN": "R10K",
+          "Value": "10k",
+          "excluded": false,
+          "ref": "R2"
+        }
+      ],
+      "quantity": 3,
+      "sha256": "026e4edbc77d69b14bb7df87528c6a6e7b7a7fd4cfb59c24bdd33ebebab27b07"
+    },
+    "drc": {
+      "complete": true,
+      "date": "2026-01-01T00:00:00",
+      "file": "drc.json",
+      "ignored_checks": [],
+      "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+      ],
+      "project": "sample",
+      "revision": null,
+      "sha256": "2a9acc5d490ac8077b8903f8f6254bf454864b50a653fe200b68436dab5ca03c",
+      "version": "10.0.9"
+    },
+    "erc": {
+      "complete": true,
+      "date": "2026-01-01T00:00:00",
+      "file": "erc.json",
+      "ignored_checks": [],
+      "included_severities": [
+        "error",
+        "warning",
+        "exclusion"
+      ],
+      "project": "sample",
+      "revision": null,
+      "sha256": "2c7307526efe500fbd297f246d81c535827046b5db8cdec1f23c4104687916ac",
+      "version": "10.0.9"
+    }
+  },
+  "findings": [
+    {
+      "blocking": true,
+      "description": "unconnected items",
+      "evidence": {
+        "description": "unconnected items",
+        "items": [
+          {
+            "description": "Pin 1 of U1",
+            "uuid": "d987096e-45c8-48a5-b252-a32547eccf3b"
+          }
+        ],
+        "severity": "error",
+        "type": "unconnected_items"
+      },
+      "id": "DRC-17675f6fa2359275",
+      "locations": [
+        "/unconnected_items/0"
+      ],
+      "section": "unconnected_items",
+      "severity": "error",
+      "sheet": "",
+      "source": "drc",
+      "type": "unconnected_items",
+      "uuid_path": ""
+    },
+    {
+      "blocking": true,
+      "description": "clearance",
+      "evidence": {
+        "description": "clearance",
+        "items": [
+          {
+            "description": "Pin 1 of U1",
+            "uuid": "d987096e-45c8-48a5-b252-a32547eccf3b"
+          }
+        ],
+        "severity": "error",
+        "type": "clearance"
+      },
+      "id": "DRC-c8b2cd99e4c4f79a",
+      "locations": [
+        "/violations/0"
+      ],
+      "section": "violations",
+      "severity": "error",
+      "sheet": "",
+      "source": "drc",
+      "type": "clearance",
+      "uuid_path": ""
+    },
+    {
+      "blocking": true,
+      "description": "pin not connected",
+      "evidence": {
+        "description": "pin not connected",
+        "items": [
+          {
+            "description": "Pin 1 of U1",
+            "uuid": "d987096e-45c8-48a5-b252-a32547eccf3b"
+          }
+        ],
+        "severity": "error",
+        "type": "pin_not_connected"
+      },
+      "id": "ERC-9d651fbfe0b26376",
+      "locations": [
+        "/sheets/0/violations/0"
+      ],
+      "section": "violations",
+      "severity": "error",
+      "sheet": "/Power/",
+      "source": "erc",
+      "type": "pin_not_connected",
+      "uuid_path": "/7b2c63b3-2d12-4efa-b6e1-b0fbafc3e547"
+    },
+    {
+      "blocking": false,
+      "description": "U1 missing identifier",
+      "evidence": {
+        "Footprint": "Demo:Package",
+        "LCSC": "",
+        "MPN": "",
+        "Value": "Regulator, 3V3",
+        "excluded": false,
+        "ref": "U1"
+      },
+      "id": "BOM-0253a029a7139ea0",
+      "locations": [
+        "record 2"
+      ],
+      "section": "components",
+      "severity": "warning",
+      "source": "bom",
+      "type": "identifier"
+    }
+  ],
+  "manual_checks": [
+    "Confirm source revision, enabled checks, exclusions and population variant.",
+    "Review electrical ratings, protection, isolation and component substitutions.",
+    "Inspect placement, return paths, stackup, impedance, SI/PI, EMC and thermals.",
+    "Confirm fabrication and assembly DFM, polarity, test access and compliance."
+  ],
+  "missing_evidence": [
+    "project unverifiable across all inputs",
+    "revision unverifiable across all inputs"
+  ],
+  "schema_version": 1,
+  "severity_counts": {
+    "error": 3,
+    "warning": 1
+  },
+  "status": "blocked"
+}

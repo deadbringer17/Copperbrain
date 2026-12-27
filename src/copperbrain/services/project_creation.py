@@ -191,6 +191,11 @@ class ProjectCreationService:
         checks = {
             "project_file": project.is_file(),
             **schematic_report.checks,
+            **{
+                f"sheet_{s}": (workspace / f"{s}.kicad_sch").is_file()
+                and self.schematic_adapter.validate(workspace / f"{s}.kicad_sch").valid
+                for s in spec.sheets
+            },
             **pcb_report.checks,
             "erc_available": erc.available and erc.error is None,
             "drc_available": drc.available and drc.error is None,
@@ -215,7 +220,12 @@ class ProjectCreationService:
         target_root = require_source_project_root(parent / spec.name)
         fingerprint = hashlib.sha256(
             json.dumps(
-                {"parent": str(parent), "spec": spec.model_dump(mode="json")},
+                {
+                    "parent": str(parent),
+                    "spec": spec.model_dump(
+                        mode="json", exclude=set() if spec.sheets else {"sheets"}
+                    ),
+                },
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()
@@ -275,7 +285,7 @@ class ProjectCreationService:
         affected = tuple(
             target_root / f"{spec.name}{suffix}"
             for suffix in (".kicad_pro", ".kicad_sch", ".kicad_pcb")
-        )
+        ) + tuple(target_root / f"{s}.kicad_sch" for s in spec.sheets)
         status = ChangeStatus.VALIDATED if validation.valid else ChangeStatus.PREPARED
         change_set = ProjectCreationChangeSet(
             id=identifier,
@@ -286,6 +296,7 @@ class ProjectCreationService:
             semantic_diff=(
                 f"create empty KiCad project {spec.name}",
                 f"initialize {spec.copper_layers}-layer empty PCB",
+                *(f"create child sheet {s}" for s in spec.sheets),
             ),
             risks=(
                 "The project contains no circuit until a separate confirmed schematic change",

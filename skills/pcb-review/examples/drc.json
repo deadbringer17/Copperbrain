@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schemas.kicad.org/drc.v1.json",
+  "kicad_version": "10.0.9",
+  "source": "sample.kicad_pcb",
+  "date": "2026-01-01T00:00:00",
+  "coordinate_units": "mm",
+  "included_severities": [
+    "error",
+    "warning",
+    "exclusion"
+  ],
+  "ignored_checks": [],
+  "violations": [
+    {
+      "severity": "error",
+      "type": "clearance",
+      "description": "clearance",
+      "items": [
+        {
+          "description": "Pin 1 of U1",
+          "uuid": "d987096e-45c8-48a5-b252-a32547eccf3b"
+        }
+      ]
+    }
+  ],
+  "unconnected_items": [
+    {
+      "severity": "error",
+      "type": "unconnected_items",
+      "description": "unconnected items",
+      "items": [
+        {
+          "description": "Pin 1 of U1",
+          "uuid": "d987096e-45c8-48a5-b252-a32547eccf3b"
+        }
+      ]
+    }
+  ],
+  "schematic_parity": []
+}

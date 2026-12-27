@@ -66,6 +66,17 @@ class ProjectScaffoldAdapter:
         pcb = destination / f"{spec.name}.kicad_pcb"
 
         created = kicad_sch_api.create_schematic(spec.name)
+        for i, name in enumerate(spec.sheets):
+            child = destination / f"{name}.kicad_sch"
+            kicad_sch_api.create_schematic(name).save(child)
+            created.add_sheet(
+                name=name,
+                filename=child.name,
+                position=(25.4 + 63.5 * (i % 4), 25.4 + 45.72 * (i // 4)),
+                size=(45.72, 25.4),
+                project_name=spec.name,
+                page_number=str(i + 2),
+            )
         created.save(schematic)
         _atomic_json(
             project,

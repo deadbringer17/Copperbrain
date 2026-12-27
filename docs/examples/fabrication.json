@@ -1,0 +1,13 @@
+{
+  "manufacturer": "other",
+  "revision": "synthetic-A",
+  "source": "Synthetic limits only. Replace with the fabricator's process sheet.",
+  "retrieved_at": "2026-01-01T00:00:00Z",
+  "min_track_width_mm": 0.2,
+  "min_clearance_mm": 0.2,
+  "min_drill_mm": 0.3,
+  "min_edge_box_margin_mm": 0.5,
+  "max_width_mm": 100,
+  "max_height_mm": 80,
+  "max_layers": 4
+}

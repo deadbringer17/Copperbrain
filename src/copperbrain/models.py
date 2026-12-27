@@ -472,6 +472,18 @@ class ProjectCreationSpec(FrozenModel):
 
     name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
     copper_layers: Literal[2, 4] = 2
+    sheets: tuple[Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")], ...] = Field(
+        default=(), max_length=12
+    )
+
+    @model_validator(mode="after")
+    def unique_sheets(self) -> ProjectCreationSpec:
+        names = [s.lower() for s in (self.name, *self.sheets)]
+        if len(set(names)) != len(names) or any(
+            re.fullmatch(r"con|aux|prn|nul|com[1-9]|lpt[1-9]", n) for n in names
+        ):
+            raise ValueError("Project and child sheets require distinct portable filenames")
+        return self
 
 
 class ProjectCreationChangeSet(FrozenModel):
@@ -1250,7 +1262,9 @@ class ConnectivityMetricRecord(FrozenModel):
     schema_version: Literal[2, 3, 4, 5] = 5
     run_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     parent_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    operation: Literal["routing_proposal", "routing_change"] = "routing_proposal"
+    operation: Literal["routing_proposal", "routing_change", "engineering_review"] = (
+        "routing_proposal"
+    )
     phase: Literal["baseline", "candidate", "prepare", "validate", "apply", "rollback"]
     outcome: Literal["success", "failure"]
     started_at: datetime
